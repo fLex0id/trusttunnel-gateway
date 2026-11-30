@@ -19,19 +19,30 @@ firewall-cmd() {
   case "$*" in
     --get-zone-of-interface=*) echo public ;;
     *--query-port=443/tcp*) return 0 ;;
-    *--query-port=4433/udp*) [[ -e "$d/added" ]] ;;
-    *--add-port=4433/udp*) touch "$d/added" ;;
-    *--remove-port=4433/udp*) rm -f "$d/added" ;;
+    *--permanent*--query-port=4433/udp*) [[ -e "$d/perm" ]] ;;
+    *--permanent*--add-port=4433/udp*) touch "$d/perm" ;;
+    *--permanent*--remove-port=4433/udp*) rm -f "$d/perm" ;;
+    *--query-port=4433/udp*) [[ -e "$d/runtime" ]] ;;
+    *--add-port=4433/udp*) touch "$d/runtime" ;;
+    *--remove-port=4433/udp*) rm -f "$d/runtime" ;;
   esac
 }
 systemctl(){ return 0; }
 ip(){ echo "1.1.1.1 via 192.0.2.1 dev eth0"; }
 fw_open 443/tcp 4433/udp
-grep -Fx 'firewalld public 4433/udp' "$FW_LEDGER"
+grep -Fx 'firewalld-perm public 4433/udp' "$FW_LEDGER"
+grep -Fx 'firewalld-runtime public 4433/udp' "$FW_LEDGER"
 ! grep -q '443/tcp' "$FW_LEDGER"
 fw_close 443/tcp 4433/udp
 ! grep -q -- '--remove-port=443/tcp' "$d/calls"
 grep -q -- '--remove-port=4433/udp' "$d/calls"
+test ! -e "$d/perm" && test ! -e "$d/runtime"
+touch "$d/runtime"
+fw_open 4433/udp
+grep -Fx 'firewalld-perm public 4433/udp' "$FW_LEDGER"
+! grep -q '^firewalld-runtime' "$FW_LEDGER"
+fw_close 4433/udp
+test ! -e "$d/perm" && test -e "$d/runtime"
 echo "Firewalld owned rules only: OK"
 fw_kind(){ echo ufw; }
 ufw(){

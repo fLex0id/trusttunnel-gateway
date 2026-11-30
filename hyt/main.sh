@@ -23,9 +23,12 @@ fw_open() {
         [[ $p =~ ^[0-9]{1,5}/(tcp|udp)$ ]] || return 1
         if ! firewall-cmd --permanent --zone="$zone" --query-port="$p" >/dev/null 2>&1; then
           firewall-cmd --permanent --zone="$zone" --add-port="$p" >>"$LOG" 2>&1 || return 1
-          printf 'firewalld %s %s\n' "$zone" "$p" >>"$FW_LEDGER" || return 1
+          printf 'firewalld-perm %s %s\n' "$zone" "$p" >>"$FW_LEDGER" || { firewall-cmd --permanent --zone="$zone" --remove-port="$p" >>"$LOG" 2>&1; return 1; }
         fi
-        firewall-cmd --zone="$zone" --add-port="$p" >>"$LOG" 2>&1 || return 1
+        if ! firewall-cmd --zone="$zone" --query-port="$p" >/dev/null 2>&1; then
+          firewall-cmd --zone="$zone" --add-port="$p" >>"$LOG" 2>&1 || return 1
+          printf 'firewalld-runtime %s %s\n' "$zone" "$p" >>"$FW_LEDGER" || { firewall-cmd --zone="$zone" --remove-port="$p" >>"$LOG" 2>&1; return 1; }
+        fi
       done ;;
     ufw)
       for p in "$@"; do
@@ -48,11 +51,14 @@ fw_close() {
     for n in "$@"; do [[ $n == "$p" ]] && requested=1; done
     if (( ! requested )); then printf '%s %s %s\n' "$kind" "$zone" "$p" >>"$tmp"; continue; fi
     case $kind in
-      firewalld)
+      firewalld-perm)
         if systemctl is-active --quiet firewalld; then
           if firewall-cmd --permanent --zone="$zone" --query-port="$p" >/dev/null 2>&1; then
             firewall-cmd --permanent --zone="$zone" --remove-port="$p" >>"$LOG" 2>&1 || requested=0
           fi
+        else requested=0; fi ;;
+      firewalld-runtime)
+        if systemctl is-active --quiet firewalld; then
           if firewall-cmd --zone="$zone" --query-port="$p" >/dev/null 2>&1; then
             firewall-cmd --zone="$zone" --remove-port="$p" >>"$LOG" 2>&1 || requested=0
           fi

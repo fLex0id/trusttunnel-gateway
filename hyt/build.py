@@ -43,11 +43,15 @@ def main():
     srv = replace_once(srv, 'fw_open 80/tcp "$PORT/tcp" "$PORT/udp"; ok', 'fw_open 80/tcp "$PORT/tcp" "$PORT/udp" || die "Не удалось открыть порты"; ok')
     srv = replace_once(srv, 'fw_close "$(srv_port)/tcp" "$(srv_port)/udp"', 'fw_close "$(srv_port)/tcp" "$(srv_port)/udp" 80/tcp || return 1')
     srv = replace_once(srv, "pkg_install qrencode || true", "pkg_install qrencode || return 1")
+    # Self-signed fixture has no renewal timer; do not include nonexistent files.
+    srv = replace_once(srv, "tt-cert.service|/etc/systemd/system/tt-cert.service|644|root:root|daemon\n"
+        "tt-cert.timer|/etc/systemd/system/tt-cert.timer|644|root:root|restart:tt-cert.timer\n",
+        '$([[ -f $s/tt-cert.service ]] && printf "%s\\n" "tt-cert.service|/etc/systemd/system/tt-cert.service|644|root:root|daemon" "tt-cert.timer|/etc/systemd/system/tt-cert.timer|644|root:root|restart:tt-cert.timer")\n')
     gw = read("src/lib/gateway.sh")
     names = """onoff ep_host ep_info doh_name ru_dns_name dns_explain_tunnel dns_explain_ru pick_doh v_ru_custom pick_ru_dns gw_exit_ip gw_apply gw_set gw_guard ru_count ru_fetch ru_active_dir ru_gc ru_download ru_update ru_enable ru_disable norm_dom ru_exc_change ru_exc_add ru_exc_del ru_exc_list ru_status tunnel_alive watchdog endpoint_rollback gw_repin udp_works gw_udp sb_install sb_version gw_update_client gw_update_singbox""".split()
     shared = "\n".join(func(gw,n) for n in names)
     overlay = read("hyt/main.sh")
-    out = "#!/usr/bin/env bash\n# hyt: standalone Hysteria2 + TrustTunnel\nset -uo pipefail\nexport PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\numask 077\n"
+    out = "#!/usr/bin/env bash\n# hyt: standalone Hysteria2 + TrustTunnel\nset -uo pipefail\nexport PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\numask 022\n"
     out += "SELF_VERSION=" + ver + "\nPY_SHA=" + hashlib.sha256(py.encode()).hexdigest()[:16] + "\n"
     out += "\n".join((ui,core,srv,shared,overlay,heredoc("py_source",py,"HYT_PY_EOF"),heredoc("gpg_key",read("src/keys/adguard-trusttunnel.asc"),"HYT_GPG_EOF"),'main "$@"\n'))
     dest = ROOT / "dist"

@@ -73,6 +73,8 @@ jobs:
         run: sudo unshare -n -m --propagation private bash -c 'set -e; ip link set lo up; python3 tests/check_hyt.py "$1" none' check "$RUNNER_TEMP/tt-bins"
       - name: Systemd and firewall lifecycle
         run: sudo env GITHUB_ACTIONS=true bash tests/check_hyt_install.sh "$RUNNER_TEMP/tt-bins"
+      - name: Foreign role clean installation
+        run: sudo env GITHUB_ACTIONS=true bash tests/check_hyt_server.sh
   second-pass:
     needs: [syntax, integration]
     runs-on: ubuntu-24.04
