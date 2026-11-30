@@ -9,6 +9,7 @@ import os
 import pathlib
 import pwd
 import socket
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -78,8 +79,7 @@ def process(args, log, **kwargs):
 
 def curl(url, proxy=None, **kwargs):
     args = ["curl", "-q", "-fsS", "--noproxy", "", "--connect-timeout", "3", "--max-time", "8"]
-    if proxy:
-        args += ["--proxy", proxy]
+    args += ["--proxy", proxy or ""]
     args.append(url)
     return subprocess.run(args, capture_output=True, timeout=12, **kwargs)
 
@@ -117,6 +117,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="tt-smoke-") as raw:
         directory = pathlib.Path(raw)
         directory.chmod(0o755)
+        client_copy = directory / "trusttunnel_client"
+        shutil.copy2(client, client_copy)
+        client_copy.chmod(0o755)
+        client = str(client_copy)
         etc = directory / "etc"
         etc.mkdir()
         tt.ETC = str(etc)

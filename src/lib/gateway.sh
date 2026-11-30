@@ -405,7 +405,7 @@ ru_gc() { # keep recent generations and every generation referenced by rollback/
   return 0
 }
 ru_download() { # effective policy overrides (pairs), one immutable generation
-  local kind tag url dst new old stage sets gen active validation fail=0 changed=0
+  local kind tag url dst new old stage sets gen active validation fail=0 batch_changed=0
   RU_CHANGED=0
   install -d -m 755 "$RULES_DIR" || return 1
   py sets-init || return 1
@@ -415,7 +415,7 @@ ru_download() { # effective policy overrides (pairs), one immutable generation
   stage=$(mktemp -d "$RULES_DIR/gen-$(date +%Y%m%d%H%M%S)-XXXXXX") || return 1
   gen=${stage##*/}
   printf '%s\n' "$sets" >"$stage/sources.conf" || { rm -rf "${stage:?}"; return 1; }
-  files_equal "$stage/sources.conf" "$active/sources.conf" || changed=1
+  files_equal "$stage/sources.conf" "$active/sources.conf" || batch_changed=1
   while read -r kind tag url; do
     [[ $tag =~ ^[a-z0-9][a-z0-9-]{0,80}$ && $url == https://* ]] || { fail=1; break; }
     dst=$active/$tag.srs
@@ -423,7 +423,7 @@ ru_download() { # effective policy overrides (pairs), one immutable generation
       warn "Не удалось скачать или проверить $tag (подробности: $LOG)"; fail=1; continue
     fi
     if ! files_equal "$stage/$tag.srs" "$dst"; then
-      changed=1
+      batch_changed=1
       if [[ -f $dst ]] && old=$(ru_count "$kind" "$dst"); then
         if (( new * 2 < old )); then
           warn "Список $tag уменьшился больше чем вдвое ($old → $new записей)"; fail=1; continue
@@ -442,7 +442,7 @@ ru_download() { # effective policy overrides (pairs), one immutable generation
     rm -rf "${stage:?}" "${validation:?}"; warn "Новый набор не прошёл sing-box check"; return 1
   fi
   rm -rf "${validation:?}"
-  if (( ! changed )); then
+  if (( ! batch_changed )); then
     rm -rf "${stage:?}"
     if (( $# )); then gw_set "$@"; else gw_apply; fi
     return $?
