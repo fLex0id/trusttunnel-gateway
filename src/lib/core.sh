@@ -34,18 +34,19 @@ conf_load() {
   done <"$CONF"
 }
 cf() { local v=${CFG[$1]:-}; printf '%s' "${v:-${2:-}}"; }     # cf КЛЮЧ [умолчание]
-conf_set() { # conf_set КЛЮЧ ЗНАЧЕНИЕ [КЛЮЧ ЗНАЧЕНИЕ …] — меняет и сразу сохраняет
+conf_set() {
   (( $# > 0 && $# % 2 == 0 )) || return 1
-  local i j
+  local i j k tmp
   for ((i=1; i<$#; i+=2)); do
     j=$((i+1))
     [[ ${!i} =~ ^[A-Z][A-Z0-9_]*$ ]] || return 1
-    [[ ${!j} == *[\"\$\`\\]* || ${!j} == *
-  local k tmp
+    [[ ${!j} == *[\"\$\`\\]* || ${!j} == *$'\n'* ]] && { warn "Недопустимые символы в значении ${!i}"; return 1; }
+  done
+  while (( $# >= 2 )); do CFG[$1]=$2; shift 2; done
   install -d -m 700 "$ETC" || { conf_load; return 1; }
   tmp=$(mktemp "$ETC/.tt.conf.XXXXXX") || { conf_load; return 1; }
   { echo "# Настройки tt. Меняйте через tt (меню) — после правки вручную выполните: tt apply"
-    for k in $(printf '%s\n' "${!CFG[@]}" | sort); do printf '%s="%s"\n' "$k" "${CFG[$k]}"; done
+    for k in $(printf '%s\n' "${!CFG[@]}" | sort); do printf '%s=\"%s\"\n' "$k" "${CFG[$k]}"; done
   } >"$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$CONF" || { rm -f "$tmp"; conf_load; return 1; }
 }
 role() { cf ROLE; }

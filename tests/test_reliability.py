@@ -92,6 +92,60 @@ files_equal "$ROOT/stage/a" "$ROOT/dst/a" &&
 ! files_equal "$ROOT/stage/b" "$ROOT/dst/b"
 """)
 
+    def test_settings_rollback_preserves_original(self):
+        self.shell("""
+CONF="$ETC/tt.conf"
+printf '# original\\nROLE="gateway"\\n' >"$CONF"
+cp "$CONF" "$ROOT/original"
+conf_load
+apply() { [[ $(cf ROLE) == gateway ]]; }
+! settings_transaction apply ROLE server NEW_KEY value &&
+files_equal "$CONF" "$ROOT/original" &&
+[[ $(cf ROLE) == gateway && -z $(cf NEW_KEY) ]]
+""")
+
+    def test_snapshot_restores_absence(self):
+        self.shell("""
+mkdir "$ROOT/snapshot"
+snapshot_files "$ROOT/snapshot" "$ROOT/dst" a b || exit 1
+printf 'changed' >"$ROOT/dst/a"
+printf 'created' >"$ROOT/dst/b"
+restore_files "$ROOT/snapshot" "$ROOT/dst" a b &&
+[[ $(cat "$ROOT/dst/a") == old-a && ! -e $ROOT/dst/b ]]
+""")
+
+    def test_ru_batch_rejects_all_on_failed_download(self):
+        self.shell("""
+source "$(dirname "$1")/gateway.sh"
+RULES_DIR="$ROOT/rules"
+mkdir "$RULES_DIR"
+printf 'old' >"$RULES_DIR/a.srs"
+py() { printf 'domain a first\\ndomain b second\\n'; }
+ru_fetch() {
+  [[ $1 == first ]] || return 1
+  printf 'new' >"$2"
+  echo 10
+}
+ru_count() { echo 10; }
+note() { :; }
+! ru_download &&
+[[ $(cat "$RULES_DIR/a.srs") == old && ! -e $RULES_DIR/b.srs && $RU_CHANGED == 0 ]]
+""")
+
+    def test_ru_batch_rejects_shrink(self):
+        self.shell("""
+source "$(dirname "$1")/gateway.sh"
+RULES_DIR="$ROOT/rules"
+mkdir "$RULES_DIR"
+printf 'old' >"$RULES_DIR/a.srs"
+py() { printf 'domain a first\\n'; }
+ru_fetch() { printf 'new' >"$2"; echo 4; }
+ru_count() { echo 10; }
+note() { :; }
+! ru_download &&
+[[ $(cat "$RULES_DIR/a.srs") == old && $RU_CHANGED == 0 ]]
+""")
+
     def test_verify_script(self):
         self.shell("""
 cd "$ROOT" || exit 1
