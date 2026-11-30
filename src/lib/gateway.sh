@@ -182,12 +182,15 @@ gw_health() {
   nft list table ip tt_tproxy >/dev/null 2>&1 && nft list table ip6 tt_block6 >/dev/null 2>&1 && nft list table inet tt_guard >/dev/null 2>&1 ||
     { err "Не найдены защитные таблицы nftables"; return 1; }
 }
+gw_reconcile() {
+  sysctl -q -p /etc/sysctl.d/99-tt.conf >>"$LOG" 2>&1 && gw_rules up && gw_guard && gw_health
+}
 gw_apply() {
   local s m rc=0
   [[ $(cf RU_DIRECT 0) == 1 ]] || true
   s=$(mktemp -d) || return 1
   m=$(gw_stage "$s") || { rm -rf "${s:?}"; return 1; }
-  apply_manifest "$s" "$m" gw_health || rc=1
+  apply_manifest "$s" "$m" gw_reconcile || rc=1
   rm -rf "${s:?}"
   (( rc == 0 )) || return "$rc"
   if [[ $(cf RU_DIRECT 0) == 1 ]]; then systemctl enable --now tt-ru.timer >>"$LOG" 2>&1 || warn "Не удалось запустить таймер списков"; else systemctl disable --now tt-ru.timer >>"$LOG" 2>&1 || warn "Не удалось остановить таймер списков"; fi
@@ -210,8 +213,7 @@ gw_rules() {
       if ip link show "$WG_IF" >/dev/null 2>&1; then warn "WireGuard ещё активен — защитные правила оставлены"; return 1; fi
       while ip rule del fwmark "$TPROXY_MARK" lookup "$TPROXY_TABLE" priority 100 2>/dev/null; do :; done
       ip route flush table "$TPROXY_TABLE" 2>/dev/null || true
-      nft delete table ip tt_tproxy 2>/dev/null || true
-      nft delete table ip6 tt_block6 2>/dev/null || true
+      # Keep input protection while sing-box is still listening, even with WG down.
       return 0 ;;
     up) ;;
     *) return 1 ;;
@@ -742,7 +744,7 @@ gw_uninstall() {
   yesno "Удалить шлюз с этого VPS?" n || return 0
   b=/root/tt-backup-$(date +%Y%m%d-%H%M%S); install -d -m 700 "$b"; cp -a "$ETC" "$b/etc-tt" 2>/dev/null
   systemctl disable --now tt-watchdog.timer tt-ru.timer sing-box trusttunnel-client "wg-quick@$WG_IF" >>"$LOG" 2>&1 || true
-  gw_rules down; nft delete table inet tt_guard 2>/dev/null
+  gw_rules down; nft delete table ip tt_tproxy 2>/dev/null; nft delete table ip6 tt_block6 2>/dev/null; nft delete table inet tt_guard 2>/dev/null
   rm -f /etc/systemd/system/{trusttunnel-client,sing-box,tt-watchdog,tt-ru}.service /etc/systemd/system/{tt-watchdog,tt-ru}.timer \
         "/etc/systemd/system/wg-quick@$WG_IF.service.d/10-tt.conf" /etc/sysctl.d/99-tt.conf "/etc/wireguard/$WG_IF.conf" "$SB_BIN"
   systemctl daemon-reload
