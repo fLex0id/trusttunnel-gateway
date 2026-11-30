@@ -2,23 +2,43 @@ name: Релиз
 on:
   push:
     tags: ["v*"]
+    branches: [main]
+    paths: [VERSION]
 permissions:
   contents: write
+concurrency:
+  group: release-${{ github.repository }}
+  cancel-in-progress: false
 jobs:
   release:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Версия в VERSION совпадает с тегом
-        run: test "v$(cat VERSION)" = "$GITHUB_REF_NAME"
+      - name: Версия
+        id: version
+        run: |
+          set -euo pipefail
+          tag="v$(cat VERSION)"
+          [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ $GITHUB_REF_TYPE == tag ]]; then test "$tag" = "$GITHUB_REF_NAME"; fi
+          echo "tag=$tag" >>"$GITHUB_OUTPUT"
       - name: Сборка и проверки
         run: |
           python3 build.py
           shellcheck -S warning -e SC2034,SC2154 dist/tt.sh install.sh
-          python3 -m unittest discover -s tests
+          bash -n dist/tt.sh
+          bash -n install.sh
+          python3 -m unittest discover -s tests -v
       - name: Публикация
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
         run: |
-          awk -v v="## $GITHUB_REF_NAME" '$0==v{f=1;next} /^## /{f=0} f' CHANGELOG.md > notes.md
-          gh release create "$GITHUB_REF_NAME" dist/tt.sh dist/tt.sh.sha256 --title "$GITHUB_REF_NAME" --notes-file notes.md
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Релиз $TAG уже опубликован"
+            exit 0
+          fi
+          awk -v v="## $TAG" '$0==v{f=1;next} /^## /{f=0} f' CHANGELOG.md > notes.md
+          test -s notes.md
+          gh release create "$TAG" dist/tt.sh dist/tt.sh.sha256 --target "$GITHUB_SHA" --title "$TAG" --notes-file notes.md
