@@ -183,13 +183,14 @@ gw_apply() {
   m=$(gw_stage "$s") || { rm -rf "${s:?}"; return 1; }
   apply_manifest "$s" "$m" gw_health || rc=1
   rm -rf "${s:?}"
+  (( rc == 0 )) || return "$rc"
   if [[ $(cf RU_DIRECT 0) == 1 ]]; then systemctl enable --now tt-ru.timer >>"$LOG" 2>&1; else systemctl disable --now tt-ru.timer >>"$LOG" 2>&1; fi
   return "$rc"
 }
 gw_set() { # gw_set КЛЮЧ ЗНАЧЕНИЕ … — изменить, применить; при сбое вернуть прежнее
   local -A old=(); local k
   for ((k = 1; k < $#; k += 2)); do old[${!k}]=${CFG[${!k}]:-}; done
-  conf_set "$@"
+  conf_set "$@" || return 1
   gw_apply && return 0
   for k in "${!old[@]}"; do conf_set "$k" "${old[$k]}"; done
   gw_apply >>"$LOG" 2>&1 || true
@@ -295,6 +296,7 @@ cl_add() { # имя [тихо]
 }
 cl_show() {
   local n=$1 f=$ETC/clients/$1.conf
+  valid_client "$n" || die "Некорректное имя клиента"
   [[ -f $f ]] || die "Клиента «$n» нет"
   card "WireGuard · $n"
   KV_W=8 kv "Адрес" "$(awk -F' *= *' '/^Address/{print $2}' "$f")"
@@ -313,46 +315,73 @@ cl_remove() {
     pick_from n "Кого удалить" "${cs[@]}" || return 1
     yesno "Удалить $n? Устройство больше не подключится" n || return 0
   fi
+  valid_client "$n" || die "Некорректное имя клиента"
   [[ -f $ETC/peers/$n.peer ]] || die "Клиента «$n» нет"
-  mv -f "$ETC/peers/$n.peer" "$STATE/$n.peer.removed"
+  mv -f "$ETC/peers/$n.peer" "$STATE/$n.peer.removed" || return 1
   if gw_apply >>"$LOG" 2>&1; then rm -f "$ETC/clients/$n.conf" "$STATE/$n.peer.removed"; ok "Клиент $n удалён"
   else mv -f "$STATE/$n.peer.removed" "$ETC/peers/$n.peer"; die "Не удалось удалить клиента (журнал: $LOG)"; fi
 }
 cl_list() { echo; C_OK="$c_ok" C_DIM="$c_dim" C_0="$c_0" WG_DUMP="$(wg show "$WG_IF" dump 2>/dev/null | tail -n +2)" py clients; }
 
 # ── российские сайты напрямую ────────────────────────────────────────────────
-ru_fetch() { # url файл — через туннель, до 5 попыток: единичный сбой соединения не должен срывать загрузку
-  local i
+ru_count() { # kind, SRS file → number of validated entries
+  local decoded count
+  decoded=$(mktemp) || return 1
+  if ! timeout 60 "$SB_BIN" rule-set decompile --output "$decoded" "$2" >>"$LOG" 2>&1 ||
+     ! count=$(py rule-count "$1" "$decoded" 2>>"$LOG"); then
+    rm -f "$decoded"; return 1
+  fi
+  rm -f "$decoded"
+  [[ $count =~ ^[1-9][0-9]*$ ]] || return 1
+  printf '%s\n' "$count"
+}
+ru_fetch() { # url file kind — verify complete SRS, not just its header
+  local i count
   for i in 1 2 3 4 5; do
-    curl -fsSL --connect-timeout 20 -m 180 -x "socks5h://127.0.0.1:$TEST_PORT" -o "$2" "$1" 2>>"$LOG" \
-      && [[ $(head -c 3 "$2") == SRS ]] && return 0
+    if curl -fsSL --connect-timeout 20 -m 180 --max-filesize 67108864 -x "socks5h://127.0.0.1:$TEST_PORT" -o "$2" "$1" 2>>"$LOG" &&
+       count=$(ru_count "$3" "$2"); then
+      printf '%s\n' "$count"; return 0
+    fi
     echo "$(date '+%F %T') список: попытка $i не удалась ($1)" >>"$LOG"
     (( i < 5 )) && sleep $((i * 3))
   done
   return 1
 }
-ru_download() { # через туннель; новый список заметно меньше прежнего — не принимается (защита от порчи)
-  local kind tag url tmp dst old new fail=0
+ru_download() {
+  local kind tag url dst new old stage sets manifest='' fail=0
   RU_CHANGED=0
-  install -d -m 755 "$RULES_DIR"
+  install -d -m 755 "$RULES_DIR" || return 1
+  sets=$(py sets) || return 1
+  [[ -n $sets ]] || return 1
+  stage=$(mktemp -d "$RULES_DIR/.batch.XXXXXX") || return 1
   while read -r kind tag url; do
-    dst=$RULES_DIR/$tag.srs; tmp=$(mktemp "$RULES_DIR/.dl.XXXXXX")
-    if ru_fetch "$url" "$tmp"; then
-      new=$(stat -c %s "$tmp"); old=$(stat -c %s "$dst" 2>/dev/null || echo 0)
-      if files_equal "$tmp" "$dst"; then rm -f "$tmp"; continue; fi
-      if (( old > 0 && new * 2 < old )); then
-        rm -f "$tmp"; warn "Список $tag уменьшился больше чем вдвое ($old → $new байт) — оставлен прежний"; continue
-      fi
-      chmod 644 "$tmp"; mv -f "$tmp" "$dst"; RU_CHANGED=1; note "  ↓ $tag"
-    else
-      rm -f "$tmp"; warn "Не удалось скачать список $tag (5 попыток; подробности: $LOG)"; fail=1
+    [[ $tag =~ ^[a-z0-9-]+$ && -n $url ]] || { fail=1; break; }
+    dst=$RULES_DIR/$tag.srs
+    if ! new=$(ru_fetch "$url" "$stage/$tag.srs" "$kind"); then
+      warn "Не удалось скачать или проверить $tag (подробности: $LOG)"; fail=1; continue
     fi
-  done < <(py sets)
-  return "$fail"
+    if files_equal "$stage/$tag.srs" "$dst"; then continue; fi
+    if [[ -f $dst ]] && old=$(ru_count "$kind" "$dst"); then
+      if (( new * 2 < old )); then
+        warn "Список $tag уменьшился больше чем вдвое ($old → $new записей)"; fail=1; continue
+      fi
+    fi
+    manifest+="$tag.srs|$dst|644|root:root|none"$'\n'
+    note "  ↓ $tag ($new записей, проверен)"
+  done <<<"$sets"
+  if (( fail )); then
+    rm -rf "${stage:?}"; warn "Пакет списков отклонён, рабочие файлы не изменены"; return 1
+  fi
+  if [[ -n $manifest ]]; then
+    apply_manifest "$stage" "$manifest" true || { rm -rf "${stage:?}"; return 1; }
+    RU_CHANGED=$APPLY_CHANGED
+  fi
+  rm -rf "${stage:?}"
+  return 0
 }
 ru_update() {
   [[ $(cf RU_DIRECT 0) == 1 ]] || { note "Режим «российские сайты напрямую» выключен — обновлять нечего"; return 0; }
-  ru_download || warn "Часть списков не обновилась — работают прежние"
+  ru_download || { warn "Обновление списков не выполнено"; return 1; }
   if (( RU_CHANGED )); then ok "Списки обновлены (sing-box подхватывает их сам)"; else ok "Списки актуальны"; fi
 }
 ru_enable() {
@@ -467,20 +496,46 @@ ep_collect() { # ключ ttgw:… / файл / вручную → endpoint.json
     warn "${EP_INFO#Ошибка: }"; TT_HOST=; TT_USER=; TT_PASS=
   done
 }
-gw_endpoint() { # [ключ|файл]
-  local bk; bk=$(mktemp -d)
-  cp -a "$ETC/endpoint.json" "$ETC/endpoint.ip" "$bk/" 2>/dev/null
-  if [[ -n ${1:-} ]]; then EP_INFO=$(py ep import "$1" 2>&1) || { rm -rf "${bk:?}"; die "${EP_INFO#Ошибка: }"; }
-  else section "Сервер TrustTunnel" "Сейчас: $(ep_info)"; TT_KEY=; TT_HOST=; EP_FORCE=1 ep_collect; fi
-  [[ $(cf PIN_MODE pin) == pin ]] && { py ep pin >>"$LOG" 2>&1 || warn "IP сервера не закреплён — адрес будет определяться через DNS"; }
-  if run "Подключение к $EP_INFO" gw_apply; then rm -rf "${bk:?}"; ok "Сервер сменён · выход в интернет: $(gw_exit_ip)"; return 0; fi
-  cp -a "$bk"/. "$ETC"/; rm -rf "${bk:?}"; gw_apply >>"$LOG" 2>&1 || true
-  die "Новый сервер не отвечает (адрес, логин или пароль?) — оставлен прежний"
+endpoint_rollback() {
+  local bk=$1
+  if restore_files "$bk" "$ETC" endpoint.json endpoint.ip && gw_apply >>"$LOG" 2>&1; then
+    rm -rf "${bk:?}"; warn "Прежний сервер и IP восстановлены"
+  else
+    warn "Откат не подтверждён; резервная копия: $bk"
+  fi
+  return 1
 }
-gw_repin() { py ep pin >>"$LOG" 2>&1 || die "Не удалось узнать IP сервера"; run "Переподключение" gw_apply && ok "IP сервера закреплён заново: $(cat "$ETC/endpoint.ip" | tr '\n' ' ')"; }
+gw_endpoint() { # [ключ|файл]
+  local bk; bk=$(mktemp -d) || return 1
+  snapshot_files "$bk" "$ETC" endpoint.json endpoint.ip || { rm -rf "${bk:?}"; return 1; }
+  if [[ -n ${1:-} ]]; then
+    EP_INFO=$(py ep import "$1" 2>&1) || { warn "${EP_INFO#Ошибка: }"; endpoint_rollback "$bk"; return 1; }
+  else
+    section "Сервер TrustTunnel" "Сейчас: $(ep_info)"
+    if ! (TT_KEY=; TT_HOST=; EP_FORCE=1 ep_collect); then endpoint_rollback "$bk"; return 1; fi
+    EP_INFO=$(ep_info)
+  fi
+  if [[ $(cf PIN_MODE pin) == pin ]]; then
+    py ep pin >>"$LOG" 2>&1 || { warn "IP нового сервера не определён"; endpoint_rollback "$bk"; return 1; }
+  else
+    rm -f "$ETC/endpoint.ip" || { endpoint_rollback "$bk"; return 1; }
+  fi
+  if run "Подключение к $EP_INFO" gw_apply; then rm -rf "${bk:?}"; ok "Сервер сменён · выход в интернет: $(gw_exit_ip)"; return 0; fi
+  endpoint_rollback "$bk"
+}
+gw_repin() {
+  [[ $(cf PIN_MODE pin) == pin ]] || { warn "Закрепление IP выключено"; return 1; }
+  local bk; bk=$(mktemp -d) || return 1
+  snapshot_files "$bk" "$ETC" endpoint.json endpoint.ip || { rm -rf "${bk:?}"; return 1; }
+  if py ep pin >>"$LOG" 2>&1 && run "Переподключение" gw_apply; then
+    rm -rf "${bk:?}"; ok "IP сервера закреплён заново: $(cat "$ETC/endpoint.ip" | tr '\n' ' ')"; return 0
+  fi
+  endpoint_rollback "$bk"
+}
 udp_works() { py udp-test "$SOCKS_PORT"; }
 gw_udp() { # auto|tunnel|block
   local m=${1:-auto}
+  case $m in auto|tunnel|block) ;; *) die "Режим UDP: auto, tunnel или block" ;; esac
   if [[ $m == auto ]]; then if udp_works; then m=tunnel; else m=block; fi; fi
   gw_set UDP_MODE "$m" || die "Не удалось применить"
   ok "Режим UDP: $m — $([[ $m == tunnel ]] && echo 'UDP идёт через туннель' || echo 'UDP наружу не выпускается, браузеры переходят на TCP')"
@@ -504,12 +559,15 @@ gw_update_client() {
   section "Клиент TrustTunnel" "Установлен: $cur · последний: ${want:-не удалось узнать}"
   [[ -n $want ]] || return 1; want="v${want#v}"
   [[ $want == "$cur" ]] && { ok "Уже последняя версия"; return 0; }
-  bk=$(mktemp -d); cp -a "$TTC_DIR/trusttunnel_client" "$TTC_DIR/VERSION" "$bk/" 2>/dev/null
-  run "Загрузка и проверка подписи $want" bin_install client "$want" || { rm -rf "${bk:?}"; warn "Не удалось — оставлена $cur"; return 1; }
-  systemctl restart trusttunnel-client >>"$LOG" 2>&1
-  if gw_health; then rm -rf "${bk:?}"; conf_set TTC_VERSION "$want"; ok "Клиент обновлён: $cur → $want"; return 0; fi
-  cp -a "$bk"/. "$TTC_DIR"/; rm -rf "${bk:?}"; systemctl restart trusttunnel-client >>"$LOG" 2>&1
-  warn "Версия $want не заработала — возвращена $cur"; return 1
+  bk=$(mktemp -d) || return 1
+  snapshot_files "$bk" "$TTC_DIR" trusttunnel_client trusttunnel_client.sig VERSION && [[ -f $bk/trusttunnel_client ]] || { rm -rf "${bk:?}"; warn "Не удалось сохранить клиент"; return 1; }
+  if run "Загрузка и проверка подписи $want" bin_install client "$want" && systemctl restart trusttunnel-client >>"$LOG" 2>&1 && gw_health && conf_set TTC_VERSION "$want"; then
+    rm -rf "${bk:?}"; ok "Клиент обновлён: $cur → $want"; return 0
+  fi
+  if restore_files "$bk" "$TTC_DIR" trusttunnel_client trusttunnel_client.sig VERSION && systemctl restart trusttunnel-client >>"$LOG" 2>&1 && gw_health; then
+    rm -rf "${bk:?}"; warn "Версия $want не заработала — возвращена $cur"
+  else warn "Откат клиента не подтверждён; копия: $bk"; fi
+  return 1
 }
 # shellcheck disable=SC2120  # необязательный аргумент — версия
 gw_update_singbox() {
@@ -518,13 +576,16 @@ gw_update_singbox() {
   section "sing-box" "Установлен: $cur · последний: ${want:-не удалось узнать}"
   [[ -n $want ]] || return 1; want="v${want#v}"
   [[ $want == "$cur" ]] && { ok "Уже последняя версия"; return 0; }
-  bk=$(mktemp); cp -a "$SB_BIN" "$bk"
+  bk=$(mktemp) || return 1
+  cp -a "$SB_BIN" "$bk" || { rm -f "$bk"; warn "Не удалось сохранить sing-box"; return 1; }
   run "Загрузка sing-box $want" sb_install "$want" || { rm -f "$bk"; warn "Не удалось — оставлен $cur"; return 1; }
   if "$SB_BIN" check -c /etc/sing-box/config.json >>"$LOG" 2>&1 && systemctl restart sing-box && gw_health; then
     rm -f "$bk"; ok "sing-box обновлён: $cur → $want"; return 0
   fi
-  cp -a "$bk" "$SB_BIN"; rm -f "$bk"; systemctl restart sing-box >>"$LOG" 2>&1
-  warn "sing-box $want не принял конфигурацию — возвращён $cur"; return 1
+  if install -m 0755 "$bk" "$SB_BIN.new" && mv -f "$SB_BIN.new" "$SB_BIN" && systemctl restart sing-box >>"$LOG" 2>&1 && gw_health; then
+    rm -f "$bk"; warn "sing-box $want не заработал — возвращён $cur"
+  else warn "Откат sing-box не подтверждён; копия: $bk"; fi
+  return 1
 }
 
 # ── состояние ────────────────────────────────────────────────────────────────

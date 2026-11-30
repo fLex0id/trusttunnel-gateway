@@ -181,16 +181,22 @@ srv_apply() {
   rm -rf "${s:?}"
   return "$rc"
 }
-srv_restart_checked() { # перезапуск после изменения пользователей; при сбое — прежний credentials.toml
+srv_restart_checked() {
   local bk=$1
-  systemctl restart trusttunnel >>"$LOG" 2>&1
-  srv_health && { rm -f "$bk"; return 0; }
-  [[ -f $bk ]] && cp -a "$bk" "$TT_DIR/credentials.toml" && systemctl restart trusttunnel >>"$LOG" 2>&1
-  rm -f "$bk"
-  warn "Изменение не применилось — прежние пользователи возвращены"
+  if systemctl restart trusttunnel >>"$LOG" 2>&1 && srv_health; then rm -f "$bk"; return 0; fi
+  if cp -a -- "$bk" "$TT_DIR/credentials.toml" && systemctl restart trusttunnel >>"$LOG" 2>&1 && srv_health; then
+    rm -f "$bk"; warn "Изменение не применилось — прежние пользователи возвращены"
+  else
+    warn "Откат пользователей не подтверждён; копия: $bk"
+  fi
   return 1
 }
-creds_backup() { local b; b=$(mktemp "$STATE/creds.XXXXXX"); cp -a "$TT_DIR/credentials.toml" "$b" 2>/dev/null; echo "$b"; }
+creds_backup() {
+  local b
+  b=$(mktemp "$STATE/creds.XXXXXX") || return 1
+  cp -a "$TT_DIR/credentials.toml" "$b" || { rm -f "$b"; return 1; }
+  echo "$b"
+}
 
 # ── сертификат ───────────────────────────────────────────────────────────────
 certbot_bin() { command -v certbot 2>/dev/null || echo /opt/certbot/bin/certbot; }
@@ -309,7 +315,7 @@ u_add() {
     ask n "Имя нового пользователя" "" "$NAME_RE" "До 32 символов: латиница, цифры, . _ -"
   fi
   creds exists "$n" 2>/dev/null && die "Пользователь $n уже есть"
-  b=$(creds_backup)
+  b=$(creds_backup) || { warn "Не удалось сохранить пользователей"; return 1; }
   creds add "$n" "$p" >/dev/null || return 1
   srv_restart_checked "$b" || return 1
   ok "Пользователь $n добавлен"
@@ -319,7 +325,7 @@ u_del() {
   local n=${1:-} b
   [[ -n $n ]] || { pick_user n "Кого удалить" && yesno "Удалить $n? Его устройства отключатся" n; } || return 0
   creds exists "$n" 2>/dev/null || die "Пользователя «$n» нет"
-  b=$(creds_backup)
+  b=$(creds_backup) || { warn "Не удалось сохранить пользователей"; return 1; }
   creds del "$n" || return 1
   srv_restart_checked "$b" && ok "Пользователь $n удалён"
 }
@@ -327,7 +333,7 @@ u_pass() {
   local n=${1:-} p=${2:-} b
   [[ -n $n ]] || pick_user n "Чей пароль сменить" || return 1
   creds exists "$n" 2>/dev/null || die "Пользователя «$n» нет"
-  b=$(creds_backup)
+  b=$(creds_backup) || { warn "Не удалось сохранить пользователей"; return 1; }
   creds passwd "$n" "$p" >/dev/null || return 1
   srv_restart_checked "$b" || return 1
   ok "Пароль $n изменён — прежние ссылки больше не работают"
@@ -339,7 +345,7 @@ u_limits() {
   note "Сколько одновременных подключений разрешено (0 — без ограничений)."
   ask h2 "HTTP/2 (TCP)" "0" '^[0-9]{1,4}$' "Число от 0 до 1000"
   ask h3 "HTTP/3 (QUIC)" "0" '^[0-9]{1,4}$' "Число от 0 до 1000"
-  b=$(creds_backup)
+  b=$(creds_backup) || { warn "Не удалось сохранить пользователей"; return 1; }
   creds limits "$n" "$h2" "$h3" || return 1
   srv_restart_checked "$b" && ok "Лимиты $n заданы"
 }
@@ -348,7 +354,7 @@ u_limits() {
 srv_set() { # srv_set КЛЮЧ ЗНАЧЕНИЕ … — изменить и применить; при сбое вернуть прежнее
   local -A old=(); local k
   for ((k = 1; k < $#; k += 2)); do old[${!k}]=${CFG[${!k}]:-}; done
-  conf_set "$@"
+  conf_set "$@" || return 1
   srv_apply && return 0
   for k in "${!old[@]}"; do conf_set "$k" "${old[$k]}"; done
   srv_apply >>"$LOG" 2>&1 || true
@@ -457,13 +463,15 @@ srv_update() {
   [[ -n $want ]] || return 1
   want="v${want#v}"
   [[ $want == "$cur" ]] && { ok "Уже последняя версия"; return 0; }
-  local bk; bk=$(mktemp -d)
-  cp -a "$TT_DIR"/trusttunnel_endpoint* "$TT_DIR/VERSION" "$bk/" 2>/dev/null
-  if ! run "Загрузка и проверка подписи $want" bin_install server "$want"; then rm -rf "${bk:?}"; warn "Обновление не удалось — оставлена $cur"; return 1; fi
-  systemctl restart trusttunnel >>"$LOG" 2>&1
-  if srv_health; then rm -rf "${bk:?}"; conf_set TT_VERSION "$want"; ok "TrustTunnel обновлён: $cur → $want"; return 0; fi
-  cp -a "$bk"/. "$TT_DIR"/; rm -rf "${bk:?}"; systemctl restart trusttunnel >>"$LOG" 2>&1
-  warn "Версия $want не заработала — возвращена $cur"; return 1
+  local bk; bk=$(mktemp -d) || return 1
+  snapshot_files "$bk" "$TT_DIR" trusttunnel_endpoint trusttunnel_endpoint.sig VERSION && [[ -f $bk/trusttunnel_endpoint ]] || { rm -rf "${bk:?}"; warn "Не удалось сохранить сервер"; return 1; }
+  if run "Загрузка и проверка подписи $want" bin_install server "$want" && systemctl restart trusttunnel >>"$LOG" 2>&1 && srv_health && conf_set TT_VERSION "$want"; then
+    rm -rf "${bk:?}"; ok "TrustTunnel обновлён: $cur → $want"; return 0
+  fi
+  if restore_files "$bk" "$TT_DIR" trusttunnel_endpoint trusttunnel_endpoint.sig VERSION && systemctl restart trusttunnel >>"$LOG" 2>&1 && srv_health; then
+    rm -rf "${bk:?}"; warn "Версия $want не заработала — возвращена $cur"
+  else warn "Откат сервера не подтверждён; копия: $bk"; fi
+  return 1
 }
 srv_uninstall() {
   local b

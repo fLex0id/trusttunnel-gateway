@@ -595,6 +595,46 @@ def wanted_sets(args):
 
 
 # ── параметры сервера TrustTunnel (endpoint.json) ────────────────────────────
+def rule_count(args):
+    """Count entries in a decompiled domain/geoip list; reject unexpected selectors."""
+    if len(args) != 2 or args[0] not in ("domain", "guard", "ip"):
+        die("rule-count: domain|guard|ip FILE")
+    kind, path = args
+    keys = {"ip_cidr"} if kind == "ip" else {"domain", "domain_suffix", "domain_keyword", "domain_regex"}
+    try:
+        data = json.loads(read_text(path))
+        rules = data["rules"]
+        if not isinstance(rules, list) or not rules:
+            raise ValueError("empty rule set")
+        entries = set()
+        for rule in rules:
+            if not isinstance(rule, dict) or rule.get("type", "default") != "default" or rule.get("invert", False):
+                raise ValueError("unexpected rule type or inversion")
+            if set(rule) - keys - {"type", "invert"}:
+                raise ValueError("unexpected selector")
+            for key in keys & set(rule):
+                values = rule[key]
+                if isinstance(values, str):
+                    values = [values]
+                if not isinstance(values, list) or not values:
+                    raise ValueError("empty selector")
+                for val in values:
+                    if not isinstance(val, str) or not val.strip():
+                        raise ValueError("invalid entry")
+                    if key == "ip_cidr":
+                        net = ipaddress.ip_network(val, strict=False)
+                        if net.prefixlen == 0:
+                            raise ValueError("default route in geoip")
+                        val = str(net)
+                    entries.add((key, val))
+        if not entries:
+            raise ValueError("no entries")
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        die("некорректный набор правил: %s" % exc)
+    print(len(entries))
+    return 0
+
+
 def split_hostport(addr, default=443):
     addr = addr.strip()
     if addr.startswith("["):
@@ -761,7 +801,10 @@ def read_domains(path):
 
 def build_singbox(c):
     tproxy_port = int(c.get("TPROXY_PORT", "14205") or 14205)
-    block = c.get("UDP_MODE", "tunnel") == "block"
+    udp_mode = c.get("UDP_MODE", "tunnel")
+    if udp_mode not in ("tunnel", "block"):
+        die("некорректный UDP_MODE: %s" % udp_mode)
+    block = udp_mode == "block"
     proxy = {"type": "socks", "tag": "proxy", "server": "127.0.0.1", "server_port": SOCKS_PORT, "version": "5"}
     if block:
         proxy["network"] = "tcp"
@@ -820,9 +863,13 @@ def build_singbox(c):
         # Приоритет: исключения «через туннель» > заблокированные в РФ > исключения «напрямую» > российские
         if exc_p:
             dns_rules.append({"domain_suffix": exc_p, "action": "route", "server": "dns-remote"})
+            if block:
+                rules.append({"domain_suffix": exc_p, "network": "udp", "action": "reject"})
             rules.append(dict({"domain_suffix": exc_p, "action": "route", "outbound": "proxy"}, **pnet))
         if grd:
             dns_rules.append({"rule_set": grd, "action": "route", "server": "dns-remote"})
+            if block:
+                rules.append({"rule_set": grd, "network": "udp", "action": "reject"})
             rules.append(dict({"rule_set": grd, "action": "route", "outbound": "proxy"}, **pnet))
         if exc_d:
             dns_rules.append({"domain_suffix": exc_d, "action": "route", "server": "dns-ru"})
@@ -997,7 +1044,7 @@ def render(args):
 
 COMMANDS = {
     "render": render, "creds": creds_cmd, "key-encode": key_encode, "decoy": decoy, "users": users_table,
-    "ep": ep_cmd, "sets": wanted_sets, "next-ip": next_ip, "clients": clients_table, "udp-test": udp_test,
+    "ep": ep_cmd, "sets": wanted_sets, "rule-count": rule_count, "next-ip": next_ip, "clients": clients_table, "udp-test": udp_test,
 }
 
 
