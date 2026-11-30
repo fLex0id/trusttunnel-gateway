@@ -96,6 +96,8 @@ def setup_network(directory):
         run("ip", "link", "set", local, "up")
         run(*ns(space, "ip", "address", "add", net + ".2/24", "dev", remote))
         run(*ns(space, "ip", "link", "set", remote, "up"))
+    # TrustTunnel monitors default-route availability; this route stays isolated.
+    run("ip", "route", "add", "default", "via", ORIGIN, "dev", "tte0")
     keys = []
     for name in ("gw", "client"):
         path = directory / (name + ".key")
@@ -229,6 +231,10 @@ def main(bins):
                 time.sleep(.1)
         else:
             raise RuntimeError("origin unavailable")
+        decoy = http.server.ThreadingHTTPServer(("127.0.0.1", tt.DECOY_PORT), Handler)
+        threading.Thread(target=decoy.serve_forever, daemon=True).start()
+        stack.callback(decoy.server_close)
+        stack.callback(decoy.shutdown)
         server = stack.enter_context(process([endpoint, str(vpn), str(d / "hosts.toml")], d / "server.log"))
         wait_tcp(PORT, server)
         cli = stack.enter_context(process([str(client), "--config", str(d / "trusttunnel_client.toml")],
