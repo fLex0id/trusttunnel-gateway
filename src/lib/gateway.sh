@@ -130,8 +130,9 @@ EOF
   printf '[Unit]\nDescription=TrustTunnel: обновление списков РФ\nAfter=sing-box.service\n[Service]\nType=oneshot\nNice=10\nExecStart=%s ru update\n' "$BIN" >"$d/tt-ru.service"
   printf '[Unit]\nDescription=TrustTunnel: еженедельное обновление списков РФ\n[Timer]\nOnCalendar=weekly\nRandomizedDelaySec=12h\nPersistent=true\n[Install]\nWantedBy=timers.target\n' >"$d/tt-ru.timer"
   {
-    echo "net.ipv4.ip_forward = 1"
+    echo "net.ipv4.ip_forward = 0"
     echo "net.ipv6.conf.all.forwarding = 0"
+    echo "net.ipv6.conf.default.forwarding = 0"
     echo "net.core.rmem_max = 7500000"
     echo "net.core.wmem_max = 7500000"
     if grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null || modprobe tcp_bbr 2>/dev/null; then
@@ -168,7 +169,7 @@ wg_sync() { # пиры и ключи — без разрыва; смена ад�
     systemctl restart "wg-quick@$WG_IF" >>"$LOG" 2>&1
   fi
 }
-gw_exit_ip() { curl -fsS -m 15 -x "socks5h://127.0.0.1:$TEST_PORT" https://api.ipify.org 2>/dev/null; }
+gw_exit_ip() { curl -q -fsS --noproxy '' -m 15 -x "socks5h://127.0.0.1:$TEST_PORT" https://api.ipify.org 2>/dev/null; }
 gw_health() {
   local i ip=''
   unit_up trusttunnel-client 10 || { err "Клиент TrustTunnel не запустился"; journalctl -u trusttunnel-client -n 15 --no-pager >>"$LOG" 2>&1; return 1; }
@@ -177,6 +178,7 @@ gw_health() {
   [[ -n $ip ]] || { err "Через туннель нет выхода в интернет (адрес, логин, пароль сервера?)"; journalctl -u trusttunnel-client -n 15 --no-pager >>"$LOG" 2>&1; return 1; }
   GW_EXIT_IP=$ip
   ip link show "$WG_IF" >/dev/null 2>&1 || { err "WireGuard не поднялся"; return 1; }
+  [[ $(sysctl -n net.ipv4.ip_forward) == 0 ]] || { err "IPv4 forwarding должен быть выключен"; return 1; }
   nft list table ip tt_tproxy >/dev/null 2>&1 && nft list table ip6 tt_block6 >/dev/null 2>&1 && nft list table inet tt_guard >/dev/null 2>&1 ||
     { err "Не найдены защитные таблицы nftables"; return 1; }
 }
@@ -228,6 +230,8 @@ table ip tt_tproxy {
   chain prerouting {
     type filter hook prerouting priority mangle; policy accept;
     iifname != "$WG_IF" return
+    tcp dport 53 meta mark set $TPROXY_MARK tproxy to :$port accept
+    udp dport 53 meta mark set $TPROXY_MARK tproxy to :$port accept
     ip daddr $base.0/24 return
     fib daddr type local return
     fib daddr type broadcast return
@@ -237,6 +241,8 @@ table ip tt_tproxy {
   }
   chain input {
     type filter hook input priority filter; policy accept;
+    iifname != "$WG_IF" tcp dport $port drop
+    iifname != "$WG_IF" udp dport $port drop
     iifname != "$WG_IF" return
     meta mark $TPROXY_MARK accept
     ip protocol icmp accept
@@ -265,27 +271,40 @@ NFT
 # (пользователь ttclient) разрешены только адреса сервера; остальное отклоняется сразу.
 # Ставится перед каждым запуском клиента (ExecStartPre), поэтому переживает перезагрузку и смену сервера.
 gw_guard() {
-  local ips='' dns='' a
-  if [[ -s $ETC/endpoint.ip && $(cf PIN_MODE pin) == pin ]]; then
-    ips=$(sed 's/:[0-9]*$//' "$ETC/endpoint.ip" | grep -E "$RE_IPV4" | paste -sd, -)
+  local data kind addr port endpoints='' dns='' a=''
+  data=$(py guard-targets "$TTC_DIR/trusttunnel_client.toml") || return 1
+  while read -r kind addr port; do
+    [[ -n $kind ]] || continue
+    case $kind in
+      endpoint) endpoints+="${endpoints:+, }$addr . $port" ;;
+      dns) dns+="${dns:+, }$addr" ;;
+      *) return 1 ;;
+    esac
+  done <<<"$data"
+  if [[ -n $endpoints ]]; then
+    a+="meta skuid ttclient ip daddr . tcp dport { $endpoints } accept"$'\n'
+    a+="meta skuid ttclient ip daddr . udp dport { $endpoints } accept"$'\n'
   else
-    ips=$(getent ahostsv4 "$(ep_host)" 2>/dev/null | awk '{print $1}' | sort -u | paste -sd, -)
-    dns=$(awk '$1=="nameserver" && $2 ~ /^[0-9.]+$/ {print $2}' /etc/resolv.conf | paste -sd, -)
+    warn "tt guard: нет разрешённых адресов сервера"
   fi
-  [[ -n $ips ]] || { echo "tt guard: адрес сервера неизвестен — клиенту закрыт весь выход" >&2; ips=127.0.0.1; }
-  a="meta skuid ttclient ip daddr { $ips } accept"
-  [[ -n $dns ]] && a+=$'
-'"    meta skuid ttclient ip daddr { $dns } udp dport 53 accept"$'
-'"    meta skuid ttclient ip daddr { $dns } tcp dport 53 accept"
+  if [[ -n $dns ]]; then
+    a+="meta skuid ttclient ip daddr { $dns } udp dport 53 accept"$'\n'
+    a+="meta skuid ttclient ip daddr { $dns } tcp dport 53 accept"$'\n'
+  fi
   nft -f - <<NFT
 table inet tt_guard
 delete table inet tt_guard
 table inet tt_guard {
   chain output {
     type filter hook output priority filter; policy accept;
-    meta skuid ttclient oif "lo" accept
+    meta skuid ttclient oifname "lo" ct state established,related accept
     $a
     meta skuid ttclient counter reject
+  }
+  chain input {
+    type filter hook input priority filter; policy accept;
+    iifname != "lo" tcp dport $SOCKS_PORT drop
+    iifname != "lo" udp dport $SOCKS_PORT drop
   }
 }
 NFT
@@ -357,7 +376,7 @@ ru_count() { # kind, SRS file → number of validated entries
 ru_fetch() { # url file kind — verify complete SRS, not just its header
   local i count
   for i in 1 2 3 4 5; do
-    if curl -fsSL --connect-timeout 20 -m 180 --max-filesize 67108864 -x "socks5h://127.0.0.1:$TEST_PORT" -o "$2" "$1" 2>>"$LOG" &&
+    if curl -q -fsSL --proto '=https' --proto-redir '=https' --noproxy '' --connect-timeout 20 -m 180 --max-filesize 67108864 -x "socks5h://127.0.0.1:$TEST_PORT" -o "$2" "$1" 2>>"$LOG" &&
        count=$(ru_count "$3" "$2"); then
       printf '%s\n' "$count"; return 0
     fi
@@ -461,7 +480,7 @@ ru_status() {
   if [[ $(cf RU_DIRECT 0) == 1 ]]; then kv "Режим" "${c_ok}●${c_0} включён"; else kv "Режим" "${c_dim}○${c_0} выключен — всё идёт через туннель"; fi
   kv "DNS российских сайтов" "$(ru_dns_name "$(cf RU_DNS yandex)" "$(cf RU_DNS_CUSTOM)") · напрямую"
   kv "Домены .ru .su .рф" "$(onoff "$(cf RU_SUFFIX 1)")"
-  kv "IP-адреса России" "$(onoff "$(cf RU_GEOIP 1)")"
+  kv "IP-адреса России" "$(onoff "$(cf RU_GEOIP 0)")"
   kv "Защита заблокированных" "$(onoff "$(cf RU_GUARD 1)")"
   compgen -G "$RULES_DIR/*.srs" >/dev/null && kv "Списки" "$(find "$RULES_DIR" -maxdepth 1 -name '*.srs' | wc -l) шт., обновлены $(date -r "$(ls -t "$RULES_DIR"/*.srs | head -1)" '+%d.%m %H:%M') · раз в неделю"
   return 0
@@ -709,7 +728,7 @@ gw_questions() {
   tg_setup
 
   WG_BASE=${WG_BASE:-10.11.42}; CLIENT_DNS=${CLIENT_DNS:-1.1.1.1, 1.0.0.1}; TPROXY_PORT=${TPROXY_PORT:-14205}
-  RU_SUFFIX=${RU_SUFFIX:-1}; RU_GEOIP=${RU_GEOIP:-1}; RU_DNS=${RU_DNS:-yandex}
+  RU_SUFFIX=${RU_SUFFIX:-1}; RU_GEOIP=${RU_GEOIP:-$(cf RU_GEOIP 0)}; RU_DNS=${RU_DNS:-yandex}
   PIN_MODE=${PIN_MODE:-pin}; is_ipaddr "$(ep_host)" && PIN_MODE=name
   echo
   if yesno "Дополнительные параметры (подсеть, порты, правила для РФ)?" n; then
@@ -727,7 +746,7 @@ gw_questions() {
     if [[ $RU_ENABLE == 1 ]]; then
       section "Правила для российских сайтов"
       if yesno "Считать российскими все домены .ru, .su и .рф?" y; then RU_SUFFIX=1; else RU_SUFFIX=0; fi
-      if yesno "Пускать напрямую и всё, что идёт на российские IP-адреса?" y; then RU_GEOIP=1; else RU_GEOIP=0; fi
+      if yesno "Пускать напрямую российские IP, только если домен неизвестен?" n; then RU_GEOIP=1; else RU_GEOIP=0; fi
     fi
   fi
   if ip -4 route show 2>/dev/null | grep -v " dev $WG_IF " | grep -q "^${WG_BASE//./\\.}\."; then

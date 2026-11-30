@@ -15,6 +15,7 @@ import ipaddress
 import json
 import os
 import random
+import pathlib
 import re
 import secrets
 import shutil
@@ -32,6 +33,7 @@ CONF = os.path.join(ETC, "tt.conf")
 TT_DIR = "/opt/trusttunnel"
 TTC_DIR = "/opt/trusttunnel_client"
 RULES_DIR = "/var/lib/tt/rulesets"
+RULE_SOURCES = os.path.join(ETC, "ru-sets.conf")
 EP_FILE = os.path.join(ETC, "endpoint.json")
 PIN_FILE = os.path.join(ETC, "endpoint.ip")
 PEERS_DIR = os.path.join(ETC, "peers")
@@ -399,7 +401,7 @@ def creds_cmd(args):
 
 # ── ключ подключения шлюза ───────────────────────────────────────────────────
 EP_KEYS = ("hostname", "custom_sni", "addresses", "username", "password", "upstream_protocol",
-           "skip_verification", "certificate", "client_random", "anti_dpi", "tls_profile", "dns_upstreams")
+           "skip_verification", "certificate", "client_random", "client_random_auth_key", "anti_dpi", "tls_profile", "dns_upstreams")
 
 
 def endpoint_from_toml(text):
@@ -576,6 +578,14 @@ RU_DNS_PRESETS = {   # DNS для российских сайтов (напря�
     "quad9-doh": ("9.9.9.9", "dns.quad9.net", "/dns-query"),
     "opendns-doh": ("208.67.222.222", "doh.opendns.com", "/dns-query"),
 }
+GOV_SUFFIX = ["gosuslugi.ru", "government.ru", "kremlin.ru", "gov.ru", "nalog.ru", "sfr.gov.ru", "pfr.gov.ru",
+              "fssp.gov.ru", "sudrf.ru", "arbitr.ru", "rosreestr.ru", "xn--b1aew.xn--p1ai", "mos.ru", "mosreg.ru",
+              "pravo.gov.ru", "customs.gov.ru", "cbr.ru"]
+PUBLIC_DOH = ["cloudflare-dns.com", "one.one.one.one", "dns.google", "dns.quad9.net", "dns.nextdns.io",
+              "dns.adguard-dns.com", "dns.adguard.com", "common.dns.yandex.net", "safe.dns.yandex.net",
+              "family.dns.yandex.net", "common.dot.dns.yandex.net", "safe.dot.dns.yandex.net", "family.dot.dns.yandex.net",
+              "doh.opendns.com", "doh.cleanbrowsing.org", "dns.mullvad.net"]
+YANDEX_DNS_IPS = [x + "/32" for x in ("77.88.8.8", "77.88.8.1", "77.88.8.88", "77.88.8.2", "77.88.8.7", "77.88.8.3")]
 PRIVATE_CIDRS = ["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
                  "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16"]
 
@@ -648,6 +658,60 @@ def split_hostport(addr, default=443):
     return addr, default
 
 
+def validate_endpoint(ep):
+    if not isinstance(ep, dict):
+        die("некорректные параметры сервера")
+    for key in ("hostname", "username", "password"):
+        if not isinstance(ep.get(key), str) or not ep[key]:
+            die("отсутствует поле " + key)
+    if ep.get("upstream_protocol", "http2") not in ("http2", "http3"):
+        die("протокол: http2 или http3")
+    if ep.get("skip_verification", False) is not False:
+        die("проверка сертификата обязательна; для собственного CA передайте certificate")
+    if not isinstance(ep.get("addresses"), list) or not ep["addresses"]:
+        die("нет адресов сервера")
+    for addr in ep["addresses"]:
+        if not isinstance(addr, str):
+            die("некорректный адрес сервера")
+        host, port = split_hostport(addr)
+        if not 1 <= port <= 65535 or not (HOST_RE.fullmatch(host) or is_ip(host)):
+            die("некорректный адрес сервера: " + addr)
+        if is_ip(host) and ipaddress.ip_address(host).version != 4:
+            die("шлюз использует IPv4 для подключения к серверу")
+
+
+def guard_targets(args):
+    """Emit validated IPv4/port pairs and DNS resolvers from the deployed config."""
+    if len(args) != 1:
+        die("guard-targets: FILE")
+    ep = toml_loads(read_text(args[0])).get("endpoint", {})
+    validate_endpoint(ep)
+    tuples, names = set(), False
+    for addr in ep["addresses"]:
+        host, port = split_hostport(addr)
+        if is_ip(host):
+            tuples.add((str(ipaddress.IPv4Address(host)), port))
+        else:
+            names = True
+            try:
+                for info in socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM):
+                    tuples.add((info[4][0], port))
+            except OSError:
+                continue
+    for ip, port in sorted(tuples):
+        print("endpoint %s %d" % (ip, port))
+    if names:
+        for line in read_text("/etc/resolv.conf").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0] == "nameserver":
+                try:
+                    ip = ipaddress.IPv4Address(parts[1])
+                except ValueError:
+                    continue
+                print("dns %s 53" % ip)
+    return 0
+
+
 def ep_save(ep):
     for k in ("hostname", "addresses", "username", "password"):
         if not ep.get(k):
@@ -656,6 +720,7 @@ def ep_save(ep):
         ep["addresses"] = [ep["addresses"]]
     if not (HOST_RE.match(ep["hostname"]) or is_ip(ep["hostname"])):
         die("некорректный адрес сервера: %s" % ep["hostname"])
+    validate_endpoint(ep)
     ep["has_ipv6"] = False   # IPv6 через шлюз не пропускается
     write_file(EP_FILE, json.dumps(ep, ensure_ascii=False, indent=2), 0o600)
 
@@ -744,12 +809,18 @@ def ep_cmd(args):
 def render_client(out):
     c = load_conf()
     ep = dict(ep_load())
-    if c.get("PIN_MODE", "pin") == "pin" and os.path.exists(PIN_FILE):
+    if c.get("PIN_MODE", "pin") == "pin":
+        if not os.path.exists(PIN_FILE):
+            die("нет закреплённого IP; выполните tt repin")
         pins = [x.strip() for x in read_text(PIN_FILE).splitlines() if x.strip()]
-        if pins:
-            ep["addresses"] = pins
+        if not pins or any(not is_ip(split_hostport(addr)[0]) for addr in pins):
+            die("некорректный закреплённый IP; выполните tt repin")
+        ep["addresses"] = pins
+    validate_endpoint(ep)
+    ep["skip_verification"] = False
+    ep["has_ipv6"] = False
     lines = ["# Создано tt. Не правьте вручную: tt → Сервер TrustTunnel.",
-             'loglevel = "info"', 'vpn_mode = "general"', "killswitch_enabled = true", "", "[endpoint]"]
+             'loglevel = "info"', 'vpn_mode = "general"', "killswitch_enabled = true", "exclusions = []", "", "[endpoint]"]
     order = ["hostname", "addresses", "username", "password", "upstream_protocol"]
     for k in order + [k for k in ep if k not in order]:
         if k in ep:
@@ -861,21 +932,33 @@ def build_singbox(c):
         host, sni, path, port = parse_doh_url(c["DOH_URL"])
     else:
         die("неизвестный DNS для туннеля: %s" % name)
-    servers = [{"type": "local", "tag": "dns-bootstrap"}, make_doh("dns-remote", host, sni, path, port, "proxy")[0]]
+    servers = [make_doh("dns-remote", host, sni, path, port, "proxy")[0]]
     dns_rules, rule_sets = [], []
     rules = [
         {"inbound": ["test-in"], "action": "route", "outbound": "proxy"},   # самопроверка — всегда через туннель
+        {"port": 53, "action": "hijack-dns"},
         {"action": "sniff"},
         {"protocol": "dns", "action": "hijack-dns"},
-        {"port": 53, "action": "hijack-dns"},
         {"ip_cidr": PRIVATE_CIDRS, "action": "reject"},
     ]
     pnet = {"network": "tcp"} if block else {}
 
+    def proxy_rule(match):
+        if block:
+            rules.append(dict(match, network="udp", action="reject"))
+        rules.append(dict(match, action="route", outbound="proxy", **pnet))
+
+    # Client-selected encrypted DNS must not follow domestic IP/domain rules.
+    proxy_rule({"port": 853})
+    proxy_rule({"ip_cidr": YANDEX_DNS_IPS, "port": 443})
+    proxy_rule({"domain_suffix": PUBLIC_DOH})
+    if c.get("RU_DIRECT") == "1":
+        dns_rules.append({"domain_suffix": PUBLIC_DOH, "action": "route", "server": "dns-remote"})
+
     if c.get("RU_DIRECT") == "1":
         suffix = c.get("RU_SUFFIX", "1") == "1"
         dom = [t for k, t, _ in RU_SETS if k == "domain"]
-        ipt = [t for k, t, _ in RU_SETS if k == "ip"] if c.get("RU_GEOIP", "1") == "1" else []
+        ipt = [t for k, t, _ in RU_SETS if k == "ip"] if c.get("RU_GEOIP", "0") == "1" else []
         grd = [t for k, t, _ in RU_SETS if k == "guard"] if c.get("RU_GUARD", "1") == "1" else []
         for tag in dom + ipt + grd:
             p = os.path.join(RULES_DIR, tag + ".srs")
@@ -906,17 +989,15 @@ def build_singbox(c):
         # Приоритет: исключения «через туннель» > заблокированные в РФ > исключения «напрямую» > российские
         if exc_p:
             dns_rules.append({"domain_suffix": exc_p, "action": "route", "server": "dns-remote"})
-            if block:
-                rules.append({"domain_suffix": exc_p, "network": "udp", "action": "reject"})
-            rules.append(dict({"domain_suffix": exc_p, "action": "route", "outbound": "proxy"}, **pnet))
+            proxy_rule({"domain_suffix": exc_p})
         if grd:
             dns_rules.append({"rule_set": grd, "action": "route", "server": "dns-remote"})
-            if block:
-                rules.append({"rule_set": grd, "network": "udp", "action": "reject"})
-            rules.append(dict({"rule_set": grd, "action": "route", "outbound": "proxy"}, **pnet))
+            proxy_rule({"rule_set": grd})
         if exc_d:
             dns_rules.append({"domain_suffix": exc_d, "action": "route", "server": "dns-ru"})
             rules.append({"domain_suffix": exc_d, "action": "route", "outbound": "direct"})
+        dns_rules.append({"domain_suffix": GOV_SUFFIX, "action": "route", "server": "dns-ru"})
+        rules.append({"domain_suffix": GOV_SUFFIX, "action": "route", "outbound": "direct"})
         dns_rules.append({"rule_set": dom, "action": "route", "server": "dns-ru"})
         rules.append({"rule_set": dom, "action": "route", "outbound": "direct"})
         if suffix:
@@ -924,7 +1005,9 @@ def build_singbox(c):
             dns_rules.append({"domain_suffix": tld, "action": "route", "server": "dns-ru"})
             rules.append({"domain_suffix": tld, "action": "route", "outbound": "direct"})
         if ipt:
-            rules.append({"rule_set": ipt, "action": "route", "outbound": "direct"})
+            rules.append({"type": "logical", "mode": "and", "rules": [
+                {"rule_set": ipt}, {"domain_regex": [".+"], "invert": True}],
+                "action": "route", "outbound": "direct"})
     if block:   # UDP вне правил «напрямую» отбрасывается — браузеры откатываются на TCP
         rules.append({"network": "udp", "action": "reject"})
 
@@ -932,7 +1015,7 @@ def build_singbox(c):
     if dns_rules:
         dns["rules"] = dns_rules
     route = {"rules": rules, "final": "proxy",
-             "default_domain_resolver": {"server": "dns-bootstrap", "strategy": "prefer_ipv4"}}
+             "default_domain_resolver": {"server": "dns-remote", "strategy": "ipv4_only"}}
     if rule_sets:
         route["rule_set"] = rule_sets
     return {
@@ -972,7 +1055,7 @@ def render_wg(out):
     key = read_text(os.path.join(ETC, "wg.key")).strip()
     lines = ["# Создано tt. Клиенты: tt → Клиенты WireGuard.", "[Interface]", "Address = %s.1/24" % base,
              "ListenPort = %s" % c.get("WG_PORT", "51820"), "PrivateKey = %s" % key,
-             "# TPROXY port: %s" % c.get("TPROXY_PORT", "14205"),
+             "# TPROXY port: %s" % c.get("TPROXY_PORT", "14205"), "# policy: v3.1",
              "PreUp = /usr/local/sbin/tt rules up", "PostDown = /usr/local/sbin/tt rules down", ""]
     for name, ip, pub, psk in peers():
         lines += ["# %s" % name, "[Peer]", "PublicKey = %s" % pub]
@@ -1089,7 +1172,7 @@ def render(args):
 COMMANDS = {
     "render": render, "creds": creds_cmd, "key-encode": key_encode, "decoy": decoy, "users": users_table,
     "ep": ep_cmd, "sets": wanted_sets, "rule-count": rule_count,
-    "domain-normalize": domain_normalize, "domain-change": domain_change, "next-ip": next_ip, "clients": clients_table, "udp-test": udp_test,
+    "domain-normalize": domain_normalize, "domain-change": domain_change, "guard-targets": guard_targets, "next-ip": next_ip, "clients": clients_table, "udp-test": udp_test,
 }
 
 
