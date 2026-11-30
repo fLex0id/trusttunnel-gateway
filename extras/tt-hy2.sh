@@ -47,8 +47,8 @@ validate_cert() {
 # Use the original deployed config, not an independently maintained rule list.
 # This function is also used unchanged in the end-to-end integration test.
 render_config() {
-  python3 - "$BASE" "$DIR/settings.json" "$1" <<'PY'
-import ipaddress, json, os, re, secrets, subprocess, sys
+  python3 -I - "$BASE" "$DIR/settings.json" "$1" <<'PY'
+import ipaddress, json, re, subprocess, sys
 from pathlib import Path
 base, settings, output = map(Path, sys.argv[1:])
 c = json.loads(base.read_text())
@@ -105,7 +105,7 @@ guard() {
   port=$(get_setting port) || return 1
   valid_port "$port" || return 1
   # Only known local DNS upstreams may be reached on their configured ports.
-  dns=$(python3 - "$BASE" <<'PY'
+  dns=$(python3 -I - "$BASE" <<'PY'
 import ipaddress,json,sys
 for s in json.load(open(sys.argv[1]))["dns"]["servers"]:
     if s.get("tag") != "dns-ru": continue
@@ -154,15 +154,15 @@ prepare() (
   exec 7>/run/tt.lock
   flock -w 60 7 || die "Основной шлюз занят"
   local host cert key tmp
-  host=$(get_setting host); cert=$(get_setting cert); key=$(get_setting key)
+  host=$(get_setting host) && cert=$(get_setting cert) && key=$(get_setting key) || return 1
   validate_cert "$host" "$cert" "$key" || die "TLS: неверная цепочка, имя, ключ или срок сертификата"
-  tmp=$(mktemp "$DIR/.config.XXXXXX")
+  tmp=$(mktemp "$DIR/.config.XXXXXX") || return 1
   trap 'rm -f "$tmp"' EXIT
-  chown root:"$RUN_GROUP" "$tmp"; chmod 640 "$tmp"
-  render_config "$tmp"
-  runuser -u "$RUN_USER" -- "$SB" check -c "$tmp"
-  guard
-  if ! cmp -s "$tmp" "$DIR/config.json"; then mv -f "$tmp" "$DIR/config.json"; fi
+  chown root:"$RUN_GROUP" "$tmp" && chmod 640 "$tmp" || return 1
+  render_config "$tmp" || return 1
+  runuser -u "$RUN_USER" -- "$SB" check -c "$tmp" || return 1
+  guard || return 1
+  if ! cmp -s "$tmp" "$DIR/config.json"; then mv -f "$tmp" "$DIR/config.json" || return 1; fi
 )
 healthy() {
   local port _i
@@ -277,7 +277,7 @@ sync_mod() {
     note "Синхронизация не удалась; Hysteria2 остановлен во избежание устаревшей политики."
     return 1
   fi
-  after=$(sha256sum "$DIR/config.json")
+  after=$(sha256sum "$DIR/config.json") || { systemctl stop "$UNIT" || true; return 1; }
   if systemctl is-active --quiet "$UNIT"; then
     if [[ $before != "$after" ]]; then systemctl restart "$UNIT" && healthy; fi
   elif systemctl is-enabled --quiet "$UNIT"; then
@@ -318,7 +318,7 @@ activate_mod() {
   command -v restorecon >/dev/null && restorecon -RF "$DIR" "$BIN" || true
   write_units
   firewall_open "$(get_setting port)"
-  if ! systemctl enable --now "$UNIT" || ! healthy || ! systemctl enable --now "$TIMER"; then
+  if ! systemctl enable "$UNIT" || ! systemctl restart "$UNIT" || ! healthy || ! systemctl enable --now "$TIMER"; then
     systemctl disable --now "$UNIT" "$TIMER" || true
     die "Служба не запустилась; данные сохранены. journalctl -u $UNIT -n 50"
   fi
