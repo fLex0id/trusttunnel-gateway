@@ -64,7 +64,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends nftables iproute2 dnsutils libcap2-bin
+          sudo apt-get install -y --no-install-recommends nftables iproute2 dnsutils libcap2-bin qrencode
           id ttclient >/dev/null 2>&1 || sudo useradd -r -M -s /usr/sbin/nologin ttclient
           getent group sing-box >/dev/null || sudo groupadd -r sing-box
           id tthy2 >/dev/null 2>&1 || sudo useradd -r -M -g sing-box -s /usr/sbin/nologin tthy2

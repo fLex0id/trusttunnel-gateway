@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Independent Hysteria2 ingress; shares the deployed TrustTunnel gateway policy.
 set -Eeuo pipefail
-HY2_VERSION=1.0.0
+HY2_VERSION=1.0.1
 REPO=fLex0id/trusttunnel-gateway
 BIN=/usr/local/sbin/tt-hy2
 SB=/usr/local/bin/sing-box
@@ -275,6 +275,31 @@ q=urlencode({"sni":s["host"],"insecure":"0","obfs":"salamander","obfs-password":
 print(f'hysteria2://{quote(s["users"][name],safe="")}@{s["host"]}:{s["port"]}/?{q}#{quote(name,safe="")}')
 PY
 }
+qr_client() {
+  local name=$1
+  valid_name "$name" || die "Некорректное имя"
+  # Validate client before installing anything. Credentials travel through stdin, not argv.
+  local uri
+  uri=$(show_client "$name") || return 1
+  if ! command -v qrencode >/dev/null; then
+    if command -v apt-get >/dev/null; then
+      apt-get update >&2 && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qrencode >&2 || return 1
+    elif command -v dnf >/dev/null; then
+      dnf -y install qrencode >&2 || return 1
+    else
+      note "Установите qrencode из репозитория ОС" >&2
+      return 1
+    fi
+  fi
+  printf '%s' "$uri" | qrencode -t ANSIUTF8 -l M -m 2
+}
+present_client() {
+  show_client "$1" || return 1
+  if [[ -t 1 ]]; then
+    note "QR-код для импорта в клиент:"
+    qr_client "$1" || note "QR недоступен. Повторите: tt-hy2 qr $1" >&2
+  fi
+}
 sync_mod() {
   local before after
   before=$(sha256sum "$DIR/config.json" "$DIR/binary-stamp" 2>/dev/null || true)
@@ -313,7 +338,7 @@ finally:
     if os.path.exists(tmp): os.unlink(tmp)
 PY
   sync_mod || die "Состояние клиентов сохранено; исправьте ошибку и выполните resume"
-  if [[ $action == add ]]; then show_client "$name"; else note "Клиент отключён"; fi
+  if [[ $action == add ]]; then present_client "$name"; else note "Клиент отключён"; fi
 }
 activate_mod() {
   check_base
@@ -330,11 +355,12 @@ activate_mod() {
   fi
 }
 install_mod() {
-  local host=${1:-} port=${2:-443} name=${3:-iphone} cert=${4:-} key=${5:-}
+  local host=${1:-} port=${2:-4433} name=${3:-iphone} cert=${4:-} key=${5:-}
   check_base
   [[ ! -e $DIR && ! -e $BIN && ! -e /etc/systemd/system/$UNIT ]] || die "Мод уже настроен или установка прервалась; используйте resume"
   valid_host "$host" && valid_port "$port" && valid_name "$name" || die "Укажите FQDN, UDP-порт и имя клиента"
   port=$((10#$port))
+  [[ $port != 443 ]] || die "Порт 443 зарезервирован для других служб; используйте 4433/UDP"
   [[ -z $(ss -H -lun "sport = :$port") ]] || die "UDP-порт $port занят"
   if [[ -z $cert && -z $key ]]; then
     cert="/etc/letsencrypt/live/$host/fullchain.pem"; key="/etc/letsencrypt/live/$host/privkey.pem"
@@ -349,7 +375,7 @@ install_mod() {
   activate_mod
   note "Hysteria2 UDP: $host:$port; откройте UDP-порт в панели VPS при необходимости."
   note "WireGuard/OpenVPN и основной tt.sh не изменены."
-  show_client "$name"
+  present_client "$name"
 }
 download() {
   curl -q -fsSL --proto '=https' --proto-redir '=https' --retry 2 --connect-timeout 15 --max-time 120 -o "$2" "$1"
@@ -416,17 +442,18 @@ main() {
     flock -w 90 9 || die "Другая операция уже выполняется"
   fi
   case ${1:-} in
-    install) install_mod "${2:-}" "${3:-443}" "${4:-iphone}" "${5:-}" "${6:-}" ;;
+    install) install_mod "${2:-}" "${3:-4433}" "${4:-iphone}" "${5:-}" "${6:-}" ;;
     resume) activate_mod ;;
     add|revoke) change_client "$1" "${2:-}" ;;
     show) show_client "${2:-}" ;;
+    qr) qr_client "${2:-}" ;;
     list) python3 -c 'import json,sys; print("\n".join(sorted(json.load(open(sys.argv[1]))["users"])))' "$DIR/settings.json" ;;
     status) status_mod ;;
     sync) sync_mod ;;
     enable) activate_mod ;;
     disable) systemctl disable --now "$TIMER" "$UNIT"; note "Hysteria2 выключен; остальные транспорты не изменены" ;;
     update) update_mod ;;
-    *) printf '%s\n' "tt-hy2 install DOMAIN [UDP_PORT=443] [CLIENT=iphone] [CERT KEY]" "tt-hy2 add NAME | show NAME | list | revoke NAME | status | enable | disable | resume | update" ;;
+    *) printf '%s\n' "tt-hy2 install DOMAIN [UDP_PORT=4433] [CLIENT=iphone] [CERT KEY]" "tt-hy2 add NAME | show NAME | qr NAME | list | revoke NAME | status | enable | disable | resume | update" ;;
   esac
 }
 [[ ${BASH_SOURCE[0]} != "$0" ]] || main "$@"

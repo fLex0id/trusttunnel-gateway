@@ -39,7 +39,32 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=hy-ci.test \
   -addext subjectAltName=DNS:hy-ci.test -keyout "$d/key.pem" -out "$d/cert.pem"
 install -m 0644 "$d/cert.pem" /usr/local/share/ca-certificates/tt-hy2-ci.crt
 update-ca-certificates >/dev/null
-bash extras/tt-hy2.sh install hy-ci.test 18446 ci "$d/cert.pem" "$d/key.pem" >/dev/null
+if bash extras/tt-hy2.sh install hy-ci.test 443 ci "$d/cert.pem" "$d/key.pem"; then
+  echo "Reserved UDP/443 accepted" >&2; exit 1
+fi
+bash extras/tt-hy2.sh install hy-ci.test "" ci "$d/cert.pem" "$d/key.pem" >/dev/null
+python3 -c 'import json; assert json.load(open("/etc/tt-hy2/settings.json"))["port"]==4433'
+test -n "$(ss -H -lunp 'sport = :4433')"
+echo "Default UDP/4433 and reserved UDP/443: OK"
+tt-hy2 qr ci >"$d/qr.ansi"
+test -s "$d/qr.ansi"
+grep -q $'\033\[' "$d/qr.ansi"
+# Verify exact QR input and ANSI output without exposing credentials in CI logs.
+mkdir "$d/stub"
+cat >"$d/stub/qrencode" <<'QR'
+#!/bin/bash
+set -euo pipefail
+[[ "$*" == "-t ANSIUTF8 -l M -m 2" ]]
+actual=$(cat)
+expected=$(/usr/local/sbin/tt-hy2 show ci 2>/dev/null) # replaced below: avoid lock recursion
+[[ "$actual" == "$expected" ]]
+QR
+sed -i 's|expected=.*|expected=$(cat "$QR_EXPECTED")|' "$d/stub/qrencode"
+chmod 755 "$d/stub/qrencode"
+tt-hy2 show ci >"$d/expected"
+QR_EXPECTED="$d/expected" PATH="$d/stub:$PATH" tt-hy2 qr ci
+if tt-hy2 qr unknown >/dev/null 2>&1; then exit 1; fi
+echo "QR generation and exact URI input: OK"
 systemctl is-active --quiet tt-hy2.service
 systemctl is-active --quiet tt-hy2-sync.timer
 systemd-analyze verify tt-hy2.service tt-hy2-sync.service tt-hy2-sync.timer

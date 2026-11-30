@@ -17,13 +17,13 @@
 На VPS-1 от root (замените gateway.example.com на свой домен):
 
 ```bash
-curl -fLO https://github.com/fLex0id/trusttunnel-gateway/releases/download/hy2-v1.0.0/tt-hy2.sh
-curl -fLO https://github.com/fLex0id/trusttunnel-gateway/releases/download/hy2-v1.0.0/tt-hy2.sh.sha256
-sha256sum -c tt-hy2.sh.sha256 && bash tt-hy2.sh install gateway.example.com 443 iphone
+curl -fLO https://github.com/fLex0id/trusttunnel-gateway/releases/download/hy2-v1.0.1/tt-hy2.sh
+curl -fLO https://github.com/fLex0id/trusttunnel-gateway/releases/download/hy2-v1.0.1/tt-hy2.sh.sha256
+sha256sum -c tt-hy2.sh.sha256 && bash tt-hy2.sh install gateway.example.com 4433 iphone
 ```
 
-Разрешите UDP-порт в панели VPS. TCP/443 не нужен этому входу.
-Скопируйте выведенный URI в клиент с поддержкой Hysteria2 Salamander, например
+Разрешите UDP/4433 в панели VPS. Порт 443 зарезервирован и не используется новыми установками; существующие настройки при обновлении не меняются.
+Отсканируйте QR-код в терминале (показывается после установки и добавления клиента в интерактивной сессии) или скопируйте выведенный URI в клиент с поддержкой Hysteria2 Salamander, например
 Shadowrocket. URI содержит секреты; не публикуйте его. В клиенте настройте
 маршрутизацию всего нужного трафика и DNS через прокси, отключите IPv6-обход
 и прямой fallback. Hysteria2 является прокси, а не WireGuard-совместимым
@@ -33,6 +33,7 @@ Salamander не совместим с обычным HTTP/3; проходимо�
 ```bash
 tt-hy2 status
 tt-hy2 show iphone
+tt-hy2 qr iphone
 tt-hy2 add laptop
 tt-hy2 list
 tt-hy2 revoke laptop
