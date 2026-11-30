@@ -179,7 +179,9 @@ bin_install() {
   [[ -x $src/$f ]] || { echo "в архиве нет $f"; rm -rf "${tmp:?}"; return 1; }
   gpg_verify "$src/$f" || { rm -rf "${tmp:?}"; return 1; }
   install -d -m 755 "$dir"
-  install -m 0755 "$src/$f" "$dir/$f.new" && mv -f "$dir/$f.new" "$dir/$f"
+  if ! install -m 0755 "$src/$f" "$dir/$f.new" || ! mv -f "$dir/$f.new" "$dir/$f"; then
+    rm -f "$dir/$f.new"; rm -rf "${tmp:?}"; return 1
+  fi
   [[ -f $src/$f.sig ]] && install -m 0644 "$src/$f.sig" "$dir/$f.sig"
   rm -rf "${tmp:?}"
   if command -v chcon >/dev/null 2>&1 && [[ $(getenforce 2>/dev/null) == Enforcing ]]; then chcon -t bin_t "$dir/$f" || true; fi
@@ -190,44 +192,81 @@ bin_version() { cat "${1}/VERSION" 2>/dev/null || echo "?"; }
 # ── применение конфигурации: собрать → сравнить → подменить → перезапустить → проверить → откатить ──
 # Роль печатает манифест строк «файл|путь|режим|владелец|действие», где действие:
 #   daemon — перечитать юниты; restart:юнит; reload:юнит; nginx — проверка + reload; wg — синхронизация wg0
+# Минимальные образы Rocky могут не содержать cmp (diffutils).
+files_equal() {
+  local a b
+  [[ -f $1 && -f $2 ]] || return 1
+  if command -v cmp >/dev/null 2>&1; then cmp -s "$1" "$2"; return $?; fi
+  a=$(sha256sum "$1") && b=$(sha256sum "$2") || return 1
+  [[ ${a%% *} == "${b%% *}" ]]
+}
 APPLY_CHANGED=0
 apply_manifest() { # каталог-сборки манифест функция-проверки
-  local stage=$1 manifest=$2 health=$3 bk line f dst mode own act i=0 rc=0
+  local stage=$1 manifest=$2 health=$3 bk line f dst mode own act i=0 rc=0 done_count=0 activated=0 rollback_rc=0
   local -a changed=() acts=()
   while IFS='|' read -r f dst mode own act; do
-    [[ -n $f && -f $stage/$f ]] || continue
-    cmp -s "$stage/$f" "$dst" 2>/dev/null && continue
+    [[ -n $f ]] || continue
+    [[ -f $stage/$f && -n $dst ]] || { warn "Не найден файл сборки: $f"; return 1; }
+    files_equal "$stage/$f" "$dst" && continue
     changed+=("$f|$dst|$mode|$own|$act")
   done <<<"$manifest"
   APPLY_CHANGED=${#changed[@]}
-  (( APPLY_CHANGED )) || return 0
-  bk=$BK_DIR/$(date +%Y%m%d-%H%M%S)-$$
-  install -d -m 700 "$bk"
+  if (( APPLY_CHANGED == 0 )); then "$health"; return $?; fi
+  install -d -m 700 "$BK_DIR" || return 1
+  bk=$(mktemp -d "$BK_DIR/$(date +%Y%m%d-%H%M%S).XXXXXX") || return 1
+  # Сначала сохранить ВСЕ файлы: при ошибке резервирования ничего не меняется.
   for line in "${changed[@]}"; do
     IFS='|' read -r f dst mode own act <<<"$line"
     i=$((i + 1))
-    if [[ -e $dst ]]; then cp -a "$dst" "$bk/$i"; else : >"$bk/$i.absent"; fi
-    echo "$dst" >"$bk/$i.path"
-    install -d "$(dirname "$dst")"
-    install -m "$mode" -o "${own%%:*}" -g "${own##*:}" "$stage/$f" "$dst.tt-new" && mv -f "$dst.tt-new" "$dst"
+    if [[ -e $dst || -L $dst ]]; then
+      cp -a -- "$dst" "$bk/$i" || { warn "Не удалось создать копию $dst"; return 1; }
+    else
+      : >"$bk/$i.absent" || return 1
+    fi
+    printf '%s\n' "$dst" >"$bk/$i.path" || return 1
     [[ " ${acts[*]} " == *" $act "* ]] || acts+=("$act")
   done
-  command -v restorecon >/dev/null 2>&1 && restorecon -R "$ETC" /etc/systemd/system /etc/nginx /etc/sing-box 2>/dev/null || true
-  apply_actions "${acts[@]}" && "$health" || rc=1
+  for line in "${changed[@]}"; do
+    IFS='|' read -r f dst mode own act <<<"$line"
+    done_count=$((done_count + 1))
+    if ! install -d "$(dirname "$dst")" ||
+       ! install -m "$mode" -o "${own%%:*}" -g "${own##*:}" "$stage/$f" "$dst.tt-new" ||
+       ! mv -f "$dst.tt-new" "$dst"; then
+      rm -f -- "$dst.tt-new"
+      warn "Не удалось установить $dst"
+      rc=1; break
+    fi
+  done
+  if (( rc == 0 )); then
+    command -v restorecon >/dev/null 2>&1 && restorecon -R "$ETC" /etc/systemd/system /etc/nginx /etc/sing-box 2>/dev/null || true
+    activated=1
+    apply_actions "${acts[@]}" && "$health" || rc=1
+  fi
   if (( rc )); then
-    for ((i = 1; i <= ${#changed[@]}; i++)); do
+    for ((i = done_count; i >= 1; i--)); do
       dst=$(cat "$bk/$i.path")
-      if [[ -e $bk/$i.absent ]]; then rm -f "$dst"; else cp -a "$bk/$i" "$dst"; fi
+      if [[ -e $bk/$i.absent ]]; then
+        rm -f -- "$dst" || rollback_rc=1
+      else
+        cp -a --remove-destination -- "$bk/$i" "$dst" || rollback_rc=1
+      fi
     done
-    apply_actions "${acts[@]}" >>"$LOG" 2>&1 || true
-    warn "Новые настройки не заработали — прежние возвращены (копия: $bk)"
+    if (( activated )); then
+      apply_actions "${acts[@]}" >>"$LOG" 2>&1 || rollback_rc=1
+    fi
+    if (( rollback_rc )); then
+      warn "Откат неполный — нужна ручная проверка (копия: $bk)"
+    else
+      warn "Новые настройки не заработали — прежние файлы возвращены (копия: $bk)"
+    fi
+    return 1
   fi
   { ls -1dt "$BK_DIR"/*/ 2>/dev/null | tail -n +11 | xargs -r rm -rf; } || true
-  return "$rc"
+  return 0
 }
 apply_actions() {
   local a u
-  [[ " $* " == *" daemon "* ]] && systemctl daemon-reload
+  if [[ " $* " == *" daemon "* ]]; then systemctl daemon-reload || return 1; fi
   for a in "$@"; do
     case $a in
       daemon|none|"") ;;
@@ -278,19 +317,48 @@ tg_setup() { # вопрос при установке; токен и chat_id →
 }
 
 # ── самообновление скрипта ───────────────────────────────────────────────────
+SELF_UPDATED=0
+verify_script() { # каталог с tt.sh и tt.sh.sha256
+  local sum actual
+  sum=$(cat "$1/tt.sh.sha256") || return 1
+  [[ $sum =~ ^([0-9a-f]{64})[[:blank:]]{2}tt\.sh$ ]] || return 1
+  actual=$(sha256sum "$1/tt.sh") || return 1
+  [[ ${actual%% *} == "${BASH_REMATCH[1]}" ]] && bash -n "$1/tt.sh"
+}
 self_update() {
-  local tmp new
-  tmp=$(mktemp -d)
+  local tmp new tag
+  SELF_UPDATED=0
   section "Обновление tt" "Текущая версия: $SELF_VERSION"
-  if ! run "Загрузка последней версии" fetch "https://github.com/$TT_REPO/releases/latest/download/tt.sh" "$tmp/tt.sh" \
-     || ! fetch "https://github.com/$TT_REPO/releases/latest/download/tt.sh.sha256" "$tmp/tt.sh.sha256"; then
-    rm -rf "${tmp:?}"; die "Не удалось скачать обновление"
+  tag=$(gh_latest "$TT_REPO")
+  [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { warn "Не удалось узнать последнюю версию"; return 1; }
+  tmp=$(mktemp -d) || return 1
+  if ! run "Загрузка версии $tag" fetch "https://github.com/$TT_REPO/releases/download/$tag/tt.sh" "$tmp/tt.sh" ||
+     ! fetch "https://github.com/$TT_REPO/releases/download/$tag/tt.sh.sha256" "$tmp/tt.sh.sha256" ||
+     ! verify_script "$tmp"; then
+    rm -rf "${tmp:?}"; warn "Загрузка, контрольная сумма или синтаксис не прошли проверку"; return 1
   fi
-  (cd "$tmp" && sha256sum -c --status tt.sh.sha256) || { rm -rf "${tmp:?}"; die "Контрольная сумма не совпала — обновление отменено"; }
   new=$(sed -n 's/^SELF_VERSION=//p' "$tmp/tt.sh" | head -1)
+  [[ $new == "${tag#v}" ]] || { rm -rf "${tmp:?}"; warn "Версия файла не совпала с тегом"; return 1; }
   if [[ $new == "$SELF_VERSION" ]]; then rm -rf "${tmp:?}"; ok "Уже последняя версия ($SELF_VERSION)"; return 0; fi
-  install -m 0755 "$tmp/tt.sh" "$BIN.new" && mv -f "$BIN.new" "$BIN"
-  rm -rf "${tmp:?}"
-  ok "tt обновлён: $SELF_VERSION → $new"
-  exec "$BIN" apply
+  if ! cp -a "$BIN" "$tmp/previous" ||
+     ! install -m 0755 "$tmp/tt.sh" "$BIN.new" ||
+     ! mv -f "$BIN.new" "$BIN"; then
+    rm -f "$BIN.new"; rm -rf "${tmp:?}"; warn "Не удалось установить обновление"; return 1
+  fi
+  # Дочерний процесс наследует уже захваченную блокировку (fd 9).
+  if TT_INHERITED_LOCK=1 "$BIN" apply; then
+    rm -rf "${tmp:?}"; SELF_UPDATED=1
+    ok "tt обновлён: $SELF_VERSION → $new"; return 0
+  fi
+  if install -m 0755 "$tmp/previous" "$BIN.new" && mv -f "$BIN.new" "$BIN"; then
+    py_install && conf_load
+    if role_apply >>"$LOG" 2>&1; then
+      rm -rf "${tmp:?}"; warn "Обновление не применилось — возвращена версия $SELF_VERSION"
+    else
+      warn "Старая версия восстановлена, но проверка конфигурации не прошла (копия: $tmp)"
+    fi
+  else
+    warn "Не удалось восстановить tt; резервная копия: $tmp/previous"
+  fi
+  return 1
 }

@@ -128,16 +128,20 @@ doctor() {
   chmod 600 "$f"
   sed -i 's/\(password\|PrivateKey\|PresharedKey\|TOKEN\)\([" =:]*\)[^ ",]*/\1\2***/g' "$f"
   ok "Сводка для разбора проблем: $f"
-  note "Пароли, ключи, e-mail и адреса устройств в ней скрыты — файл можно переслать тому, кто поможет."
+  note "Часть чувствительных данных скрыта. Перед передачей проверьте сводку и журналы вручную."
 }
 maint_update_all() {
-  self_update_check || true
+  self_update_check || return 1
+  if (( SELF_UPDATED )); then
+    TT_NO_SELF_UPDATE=1 TT_INHERITED_LOCK=1 "$BIN" update
+    return $?
+  fi
   case $(role) in
     server) srv_update ;;
-    gateway) gw_update_client; gw_update_singbox ;;
+    gateway) gw_update_client && gw_update_singbox ;;
   esac
 }
-self_update_check() { [[ ${TT_NO_SELF_UPDATE:-0} == 1 ]] || (self_update); }
+self_update_check() { [[ ${TT_NO_SELF_UPDATE:-0} == 1 ]] || self_update; }
 notify_setup() { tg_setup; }
 maint_menu() {
   local c
@@ -232,9 +236,14 @@ main() {
     watchdog) [[ $(role) == gateway ]] && watchdog; return 0 ;;
     guard) [[ $(role) == gateway ]] && gw_guard; return ;;
   esac
-  exec 9>/run/tt.lock
-  if ! flock -n 9; then
-    [[ $cmd == ru && ${1:-} == update ]] && { flock 9; } || die "tt уже запущен в другом окне — дождитесь его завершения"
+  if [[ ( $cmd == apply || ( $cmd == update && ${TT_INHERITED_LOCK:-0} == 1 ) ) && /proc/self/fd/9 -ef /run/tt.lock ]]; then
+    flock -n 9 || die "Не удалось унаследовать блокировку tt"
+    unset TT_INHERITED_LOCK
+  else
+    exec 9>/run/tt.lock
+    if ! flock -n 9; then
+      [[ $cmd == ru && ${1:-} == update ]] && { flock 9; } || die "tt уже запущен в другом окне — дождитесь его завершения"
+    fi
   fi
   case $cmd in
     "") if [[ -n $(role) ]]; then role_menu; else cmd_install; fi ;;
