@@ -92,6 +92,83 @@ files_equal "$ROOT/stage/a" "$ROOT/dst/a" &&
 ! files_equal "$ROOT/stage/b" "$ROOT/dst/b"
 """)
 
+    def test_settings_rollback_preserves_original(self):
+        self.shell("""
+CONF="$ETC/tt.conf"
+printf '# original\\nROLE="gateway"\\n' >"$CONF"
+cp "$CONF" "$ROOT/original"
+conf_load
+apply() { [[ $(cf ROLE) == gateway ]]; }
+! settings_transaction apply ROLE server NEW_KEY value &&
+files_equal "$CONF" "$ROOT/original" &&
+[[ $(cf ROLE) == gateway && -z $(cf NEW_KEY) ]]
+""")
+
+    def test_snapshot_restores_absence(self):
+        self.shell("""
+mkdir "$ROOT/snapshot"
+snapshot_files "$ROOT/snapshot" "$ROOT/dst" a b || exit 1
+printf 'changed' >"$ROOT/dst/a"
+printf 'created' >"$ROOT/dst/b"
+restore_files "$ROOT/snapshot" "$ROOT/dst" a b &&
+[[ $(cat "$ROOT/dst/a") == old-a && ! -e $ROOT/dst/b ]]
+""")
+
+    def test_ru_batch_rejects_all_on_failed_download(self):
+        self.shell("""
+source "$(dirname "$1")/gateway.sh"
+RULES_DIR="$ROOT/rules"
+mkdir "$RULES_DIR"
+printf 'old' >"$RULES_DIR/a.srs"
+py() { printf 'domain a first\\ndomain b second\\n'; }
+ru_fetch() {
+  [[ $1 == first ]] || return 1
+  printf 'new' >"$2"
+  echo 10
+}
+ru_count() { echo 10; }
+note() { :; }
+! ru_download &&
+[[ $(cat "$RULES_DIR/a.srs") == old && ! -e $RULES_DIR/b.srs && $RU_CHANGED == 0 ]]
+""")
+
+    def test_ru_batch_rejects_shrink(self):
+        self.shell("""
+source "$(dirname "$1")/gateway.sh"
+RULES_DIR="$ROOT/rules"
+mkdir "$RULES_DIR"
+printf 'old' >"$RULES_DIR/a.srs"
+py() { printf 'domain a first\\n'; }
+ru_fetch() { printf 'new' >"$2"; echo 4; }
+ru_count() { echo 10; }
+note() { :; }
+! ru_download &&
+[[ $(cat "$RULES_DIR/a.srs") == old && $RU_CHANGED == 0 ]]
+""")
+
+    def test_gateway_rules_replaced_atomically(self):
+        self.shell("""
+source "$(dirname "$1")/gateway.sh"
+wg_config_base() { echo 10.11.42; }
+python3() { echo 14205; }
+nft() {
+  [[ $1 == -f && $2 == - ]] || return 7
+  cat >"$ROOT/nft"
+}
+ip() {
+  printf '%s\\n' "$*" >>"$ROOT/ip"
+  if [[ $1 == rule && $2 == show ]]; then
+    echo '100: from all fwmark 0x1 lookup 100'
+  fi
+}
+gw_rules up || exit 1
+grep -q '^delete table ip tt_tproxy$' "$ROOT/nft" &&
+grep -q '^delete table ip6 tt_block6$' "$ROOT/nft" &&
+grep -q 'tproxy to :14205' "$ROOT/nft" &&
+grep -q '^route replace local' "$ROOT/ip" &&
+! grep -Eq 'rule del|route flush|rule add' "$ROOT/ip"
+""")
+
     def test_verify_script(self):
         self.shell("""
 cd "$ROOT" || exit 1

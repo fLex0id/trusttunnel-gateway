@@ -34,26 +34,43 @@ conf_load() {
   done <"$CONF"
 }
 cf() { local v=${CFG[$1]:-}; printf '%s' "${v:-${2:-}}"; }     # cf КЛЮЧ [умолчание]
-conf_set() { # conf_set КЛЮЧ ЗНАЧЕНИЕ [КЛЮЧ ЗНАЧЕНИЕ …] — меняет и сразу сохраняет
-  while (( $# >= 2 )); do
-    [[ $2 == *[\"\$\`\\]* || $2 == *$'\n'* ]] && die "Недопустимые символы в значении $1"
-    CFG[$1]=$2; shift 2
+conf_set() {
+  (( $# > 0 && $# % 2 == 0 )) || return 1
+  local i j k tmp
+  for ((i=1; i<$#; i+=2)); do
+    j=$((i+1))
+    [[ ${!i} =~ ^[A-Z][A-Z0-9_]*$ ]] || return 1
+    [[ ${!j} == *[\"\$\`\\]* || ${!j} == *$'\n'* ]] && { warn "Недопустимые символы в значении ${!i}"; return 1; }
   done
-  local k tmp
-  install -d -m 700 "$ETC"
-  tmp=$(mktemp "$ETC/.tt.conf.XXXXXX")
+  while (( $# >= 2 )); do CFG[$1]=$2; shift 2; done
+  install -d -m 700 "$ETC" || { conf_load; return 1; }
+  tmp=$(mktemp "$ETC/.tt.conf.XXXXXX") || { conf_load; return 1; }
   { echo "# Настройки tt. Меняйте через tt (меню) — после правки вручную выполните: tt apply"
-    for k in $(printf '%s\n' "${!CFG[@]}" | sort); do printf '%s="%s"\n' "$k" "${CFG[$k]}"; done
-  } >"$tmp"
-  chmod 600 "$tmp"; mv -f "$tmp" "$CONF"
+    for k in $(printf '%s\n' "${!CFG[@]}" | sort); do printf '%s=\"%s\"\n' "$k" "${CFG[$k]}"; done
+  } >"$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$CONF" || { rm -f "$tmp"; conf_load; return 1; }
 }
 role() { cf ROLE; }
+settings_transaction() {
+  local apply=$1 bk
+  shift
+  bk=$(mktemp -d) || return 1
+  snapshot_files "$bk" "$ETC" tt.conf || { rm -rf "${bk:?}"; return 1; }
+  if conf_set "$@" && "$apply"; then rm -rf "${bk:?}"; return 0; fi
+  if restore_files "$bk" "$ETC" tt.conf && conf_load && "$apply" >>"$LOG" 2>&1; then
+    rm -rf "${bk:?}"; warn "Предыдущие настройки восстановлены"
+  else
+    warn "Откат настроек не подтверждён; копия: $bk"
+  fi
+  return 1
+}
 
 # ── встроенный Python-модуль ─────────────────────────────────────────────────
 py_install() { # встроенный tt.py → /usr/local/lib/tt/tt.py, если содержимое изменилось (сверка по SHA256)
+  local tmp
   if [[ ! -f $PY ]] || ! grep -qx "# tt-build: $PY_SHA" "$PY"; then
-    install -d -m 755 "$LIB"
-    { py_source; echo "# tt-build: $PY_SHA"; } >"$PY.tmp" && chmod 644 "$PY.tmp" && mv -f "$PY.tmp" "$PY"
+    install -d -m 755 "$LIB" || return 1
+    tmp=$(mktemp "$LIB/.tt.py.XXXXXX") || return 1
+    { py_source; echo "# tt-build: $PY_SHA"; } >"$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$PY" || { rm -f "$tmp"; return 1; }
   fi
 }
 py() { python3 -I "$PY" "$@"; }
@@ -79,7 +96,7 @@ APT_UPDATED=0
 pkg_install() {
   case $PM in
     dnf) dnf -y install "$@" ;;
-    apt) if (( APT_UPDATED == 0 )); then apt-get update -y && APT_UPDATED=1; fi
+    apt) if (( APT_UPDATED == 0 )); then apt-get update -y || return 1; APT_UPDATED=1; fi
          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$@" ;;
     *) return 1 ;;
   esac
@@ -95,7 +112,10 @@ ensure_swap() { # маленький VPS без swap: менеджер паке�
   local mem swap free f=/swapfile
   mem=$(mem_mb); swap=$(awk '/^SwapTotal:/{print $2}' /proc/meminfo)
   (( mem < 2000 && swap == 0 )) || return 0
-  if [[ -f $f ]] && ! grep -q "^$f " /proc/swaps; then swapon "$f" 2>/dev/null && { ok "Подключён swap $f"; return 0; }; fi
+  if [[ -e $f || -L $f ]]; then
+    if [[ -f $f && ! -L $f ]] && swapon "$f" 2>/dev/null; then ok "Подключён swap $f"; else warn "Существующий $f не изменён: не удалось подключить swap"; fi
+    return 0
+  fi
   free=$(df -Pm / | awk 'NR==2{print $4}')
   (( free >= 2048 )) || { warn "RAM $mem МБ без swap и мало места на диске — установка пакетов может прерваться"; return 0; }
   if dd if=/dev/zero of="$f" bs=1M count=1024 status=none && chmod 600 "$f" && mkswap "$f" >/dev/null && swapon "$f"; then
@@ -172,13 +192,14 @@ bin_install() {
     server) repo=TrustTunnel/TrustTunnel; name=trusttunnel; dir=$TT_DIR; f="trusttunnel_endpoint" ;;
     client) repo=TrustTunnel/TrustTunnelClient; name=trusttunnel_client; dir=$TTC_DIR; f="trusttunnel_client" ;;
   esac
-  tmp=$(mktemp -d)
+  [[ $ver =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+  tmp=$(mktemp -d) || return 1
   fetch "https://github.com/$repo/releases/download/$ver/$name-$ver-linux-$a.tar.gz" "$tmp/r.tgz" || { rm -rf "${tmp:?}"; return 1; }
   tar -xzf "$tmp/r.tgz" -C "$tmp" || { rm -rf "${tmp:?}"; return 1; }
   src=$(dirname "$(find "$tmp" -type f -name "$f" | head -1)")
   [[ -x $src/$f ]] || { echo "в архиве нет $f"; rm -rf "${tmp:?}"; return 1; }
   gpg_verify "$src/$f" || { rm -rf "${tmp:?}"; return 1; }
-  install -d -m 755 "$dir"
+  install -d -m 755 "$dir" || { rm -rf "${tmp:?}"; return 1; }
   if ! install -m 0755 "$src/$f" "$dir/$f.new" || ! mv -f "$dir/$f.new" "$dir/$f"; then
     rm -f "$dir/$f.new"; rm -rf "${tmp:?}"; return 1
   fi
@@ -188,6 +209,33 @@ bin_install() {
   echo "$ver" >"$dir/VERSION"
 }
 bin_version() { cat "${1}/VERSION" 2>/dev/null || echo "?"; }
+
+# Снимок файлов одного каталога. Отсутствие файла также является частью снимка.
+snapshot_files() {
+  local backup=$1 dir=$2 name
+  shift 2
+  for name in "$@"; do
+    if [[ -e $dir/$name || -L $dir/$name ]]; then
+      cp -a -- "$dir/$name" "$backup/$name" || return 1
+    else
+      : >"$backup/$name.absent" || return 1
+    fi
+  done
+}
+restore_files() {
+  local backup=$1 dir=$2 name rc=0
+  shift 2
+  for name in "$@"; do
+    if [[ -f $backup/$name.absent ]]; then
+      rm -f -- "$dir/$name" || rc=1
+    elif [[ -e $backup/$name || -L $backup/$name ]]; then
+      cp -a --remove-destination -- "$backup/$name" "$dir/$name" || rc=1
+    else
+      rc=1
+    fi
+  done
+  return "$rc"
+}
 
 # ── применение конфигурации: собрать → сравнить → подменить → перезапустить → проверить → откатить ──
 # Роль печатает манифест строк «файл|путь|режим|владелец|действие», где действие:

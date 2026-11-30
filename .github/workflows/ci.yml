@@ -23,3 +23,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: python3 --version && python3 -m unittest discover -s tests -v
+
+  singbox:
+    name: Реальные SRS и sing-box 1.14.4
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Проверенная версия sing-box
+        run: |
+          curl -fsSL --retry 3 --connect-timeout 15 --max-time 180 -o sb.tgz https://github.com/SagerNet/sing-box/releases/download/v1.14.4/sing-box-1.14.4-linux-amd64.tar.gz
+          echo '699a1b510aa4396b2176d32d1181920399ebf1e267835da6f3b598d0f7c24968  sb.tgz' | sha256sum -c
+          tar -xzf sb.tgz
+          echo "$PWD/sing-box-1.14.4-linux-amd64" >>"$GITHUB_PATH"
+      - name: Проверка реальных наборов и конфигураций
+        run: python3 tests/check_singbox.py

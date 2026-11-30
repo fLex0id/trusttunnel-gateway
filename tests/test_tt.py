@@ -140,6 +140,42 @@ class ServerTest(Base):
         self.assertIn("ipv6_available = true", rd(os.path.join(out, "vpn.toml")))
 
 
+class RuleValidationTest(Base):
+    def count(self, kind, rules):
+        path = os.path.join(self.etc, "rules.json")
+        wr(path, json.dumps({"version": 3, "rules": rules}))
+        return self.run_cmd("rule-count", kind, path)[1].strip()
+
+    def test_domain_count_unique(self):
+        self.assertEqual(self.count("domain", [{"domain": ["a.ru", "a.ru"], "domain_suffix": ["b.ru"]}]), "2")
+
+    def test_ip_count(self):
+        self.assertEqual(self.count("ip", [{"ip_cidr": ["192.0.2.0/24", "192.0.2.0/24", "2001:db8::/32"]}]), "2")
+
+    def test_reject_bad_sets(self):
+        for kind, rules in [
+            ("domain", []), ("guard", [{"domain": []}]), ("domain", [{"domain": ["a.ru"]}, {}]),
+            ("domain", [{"ip_cidr": ["1.2.3.0/24"]}]), ("ip", [{"ip_cidr": ["0.0.0.0/0"]}]),
+            ("guard", [{"domain": ["a.ru"], "invert": True}]), ("ip", [{"ip_cidr": ["invalid"]}]),
+        ]:
+            with self.subTest(kind=kind, rules=rules), self.assertRaises(SystemExit):
+                self.count(kind, rules)
+
+    def test_idna_and_invalid_domain(self):
+        self.assertEqual(self.run_cmd("domain-normalize", "https://ПРИМЕР.РФ./path")[1].strip(), "xn--e1afmkfd.xn--p1ai")
+        for value in ("a..ru", "-a.ru", "a_.ru", "192.0.2.1"):
+            with self.assertRaises(SystemExit):
+                self.run_cmd("domain-normalize", value)
+
+    def test_exception_move(self):
+        self.run_cmd("domain-change", "direct", "пример.рф")
+        self.run_cmd("domain-change", "proxy", "xn--e1afmkfd.xn--p1ai")
+        self.assertEqual(self.tt.read_domains(self.tt.EXC_DIRECT), [])
+        self.assertEqual(self.tt.read_domains(self.tt.EXC_PROXY), ["xn--e1afmkfd.xn--p1ai"])
+        self.run_cmd("domain-change", "del", "пример.рф")
+        self.assertEqual(self.tt.read_domains(self.tt.EXC_PROXY), [])
+
+
 class GatewayTest(Base):
     def setUp(self):
         super().setUp()
@@ -183,6 +219,20 @@ class GatewayTest(Base):
         self.assertEqual(cfg["outbounds"][0]["network"], "tcp")
         self.assertEqual(cfg["route"]["rules"][-1], {"network": "udp", "action": "reject"})
 
+    def test_block_guard_before_direct(self):
+        self.conf(RU_DIRECT="1", UDP_MODE="block")
+        wr(self.tt.EXC_PROXY, "blocked.ru\n")
+        rules = self.tt.build_singbox(self.tt.load_conf())["route"]["rules"]
+        first_direct = next(i for i, rule in enumerate(rules) if rule.get("outbound") == "direct")
+        for match in ({"domain_suffix": ["blocked.ru"]}, {"rule_set": ["ru-blocked"]}):
+            rule = dict(match, network="udp", action="reject")
+            self.assertLess(rules.index(rule), first_direct)
+
+    def test_invalid_udp_mode(self):
+        self.conf(UDP_MODE="invalid")
+        with self.assertRaises(SystemExit):
+            self.tt.build_singbox(self.tt.load_conf())
+
     def test_wg_peers_sorted(self):
         self.conf(WG_BASE="10.9.8", WG_PORT="51820")
         wr(os.path.join(self.etc, "wg.key"), "KEY\n")
@@ -196,6 +246,8 @@ class GatewayTest(Base):
         wg = rd(os.path.join(out, "wg0.conf"))
         self.assertLess(wg.index("PA"), wg.index("PB"))
         self.assertIn("ListenPort = 51820", wg)
+        self.assertIn("PreUp = /usr/local/sbin/tt rules up", wg)
+        self.assertIn("# TPROXY port: 14205", wg)
         rc, ip = self.run_cmd("next-ip")
         self.assertEqual(ip.strip(), "10.9.8.3")
 

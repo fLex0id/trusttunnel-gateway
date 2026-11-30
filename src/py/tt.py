@@ -595,6 +595,46 @@ def wanted_sets(args):
 
 
 # ── параметры сервера TrustTunnel (endpoint.json) ────────────────────────────
+def rule_count(args):
+    """Count entries in a decompiled domain/geoip list; reject unexpected selectors."""
+    if len(args) != 2 or args[0] not in ("domain", "guard", "ip"):
+        die("rule-count: domain|guard|ip FILE")
+    kind, path = args
+    keys = {"ip_cidr"} if kind == "ip" else {"domain", "domain_suffix", "domain_keyword", "domain_regex"}
+    try:
+        data = json.loads(read_text(path))
+        rules = data["rules"]
+        if not isinstance(rules, list) or not rules:
+            raise ValueError("empty rule set")
+        entries = set()
+        for rule in rules:
+            if not isinstance(rule, dict) or rule.get("type", "default") != "default" or rule.get("invert", False):
+                raise ValueError("unexpected rule type or inversion")
+            if set(rule) - keys - {"type", "invert"} or not keys & set(rule):
+                raise ValueError("unexpected or empty selector")
+            for key in keys & set(rule):
+                values = rule[key]
+                if isinstance(values, str):
+                    values = [values]
+                if not isinstance(values, list) or not values:
+                    raise ValueError("empty selector")
+                for val in values:
+                    if not isinstance(val, str) or not val.strip():
+                        raise ValueError("invalid entry")
+                    if key == "ip_cidr":
+                        net = ipaddress.ip_network(val, strict=False)
+                        if net.prefixlen == 0:
+                            raise ValueError("default route in geoip")
+                        val = str(net)
+                    entries.add((key, val))
+        if not entries:
+            raise ValueError("no entries")
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        die("некорректный набор правил: %s" % exc)
+    print(len(entries))
+    return 0
+
+
 def split_hostport(addr, default=443):
     addr = addr.strip()
     if addr.startswith("["):
@@ -740,28 +780,74 @@ def make_doh(tag, host, sni, path, port, detour=None):
     return srv, boot
 
 
+def normalize_domain(raw):
+    item = raw.strip().lower()
+    if "://" in item:
+        parsed = urlsplit(item)
+        if parsed.scheme not in ("http", "https") or parsed.username or parsed.password or not parsed.hostname:
+            raise ValueError("invalid URL")
+        item = parsed.hostname
+    item = item.lstrip(".").rstrip(".")
+    item = item.encode("idna").decode("ascii")
+    labels = item.split(".")
+    if len(item) > 253 or not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in labels):
+        raise ValueError("invalid domain")
+    if is_ip(item):
+        raise ValueError("IP address is not a domain")
+    return item
+
+
+def domain_normalize(args):
+    try:
+        if len(args) != 1:
+            raise ValueError("expected one domain")
+        print(normalize_domain(args[0]))
+    except (ValueError, UnicodeError):
+        die("некорректный домен")
+    return 0
+
+
 def read_domains(path):
     out = []
     try:
         lines = read_text(path).splitlines()
-    except OSError:
+    except FileNotFoundError:
         return out
     for raw in lines:
-        item = raw.split("#", 1)[0].strip().lower().lstrip(".")
+        item = raw.split("#", 1)[0].strip()
         if not item:
             continue
         try:
-            item = item.encode("idna").decode("ascii")
-        except UnicodeError:
+            item = normalize_domain(item)
+        except (ValueError, UnicodeError):
+            warn("некорректный домен в %s" % path)
             continue
-        if re.fullmatch(r"[a-z0-9]([a-z0-9._-]*[a-z0-9])?", item) and item not in out:
+        if item not in out:
             out.append(item)
     return out
 
 
+def domain_change(args):
+    if len(args) != 2 or args[0] not in ("direct", "proxy", "del"):
+        die("domain-change: direct|proxy|del DOMAIN")
+    try:
+        kind, dom = args[0], normalize_domain(args[1])
+        for name, path in (("direct", EXC_DIRECT), ("proxy", EXC_PROXY)):
+            items = [item for item in read_domains(path) if item != dom]
+            if kind == name:
+                items.append(dom)
+            write_file(path, "".join(item + "\n" for item in items), 0o600)
+    except (OSError, ValueError, UnicodeError) as exc:
+        die("не удалось изменить исключения: %s" % exc)
+    return 0
+
+
 def build_singbox(c):
     tproxy_port = int(c.get("TPROXY_PORT", "14205") or 14205)
-    block = c.get("UDP_MODE", "tunnel") == "block"
+    udp_mode = c.get("UDP_MODE", "tunnel")
+    if udp_mode not in ("tunnel", "block"):
+        die("некорректный UDP_MODE: %s" % udp_mode)
+    block = udp_mode == "block"
     proxy = {"type": "socks", "tag": "proxy", "server": "127.0.0.1", "server_port": SOCKS_PORT, "version": "5"}
     if block:
         proxy["network"] = "tcp"
@@ -820,9 +906,13 @@ def build_singbox(c):
         # Приоритет: исключения «через туннель» > заблокированные в РФ > исключения «напрямую» > российские
         if exc_p:
             dns_rules.append({"domain_suffix": exc_p, "action": "route", "server": "dns-remote"})
+            if block:
+                rules.append({"domain_suffix": exc_p, "network": "udp", "action": "reject"})
             rules.append(dict({"domain_suffix": exc_p, "action": "route", "outbound": "proxy"}, **pnet))
         if grd:
             dns_rules.append({"rule_set": grd, "action": "route", "server": "dns-remote"})
+            if block:
+                rules.append({"rule_set": grd, "network": "udp", "action": "reject"})
             rules.append(dict({"rule_set": grd, "action": "route", "outbound": "proxy"}, **pnet))
         if exc_d:
             dns_rules.append({"domain_suffix": exc_d, "action": "route", "server": "dns-ru"})
@@ -882,7 +972,8 @@ def render_wg(out):
     key = read_text(os.path.join(ETC, "wg.key")).strip()
     lines = ["# Создано tt. Клиенты: tt → Клиенты WireGuard.", "[Interface]", "Address = %s.1/24" % base,
              "ListenPort = %s" % c.get("WG_PORT", "51820"), "PrivateKey = %s" % key,
-             "PostUp = /usr/local/sbin/tt rules up", "PostDown = /usr/local/sbin/tt rules down", ""]
+             "# TPROXY port: %s" % c.get("TPROXY_PORT", "14205"),
+             "PreUp = /usr/local/sbin/tt rules up", "PostDown = /usr/local/sbin/tt rules down", ""]
     for name, ip, pub, psk in peers():
         lines += ["# %s" % name, "[Peer]", "PublicKey = %s" % pub]
         if psk:
@@ -997,7 +1088,8 @@ def render(args):
 
 COMMANDS = {
     "render": render, "creds": creds_cmd, "key-encode": key_encode, "decoy": decoy, "users": users_table,
-    "ep": ep_cmd, "sets": wanted_sets, "next-ip": next_ip, "clients": clients_table, "udp-test": udp_test,
+    "ep": ep_cmd, "sets": wanted_sets, "rule-count": rule_count,
+    "domain-normalize": domain_normalize, "domain-change": domain_change, "next-ip": next_ip, "clients": clients_table, "udp-test": udp_test,
 }
 
 

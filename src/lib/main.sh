@@ -226,7 +226,7 @@ main() {
   [[ $EUID -eq 0 ]] || { echo "Нужны права root: sudo tt" >&2; exit 1; }
   install -d -m 755 "$(dirname "$LOG")"; touch "$LOG"; chmod 600 "$LOG"
   install -d -m 755 "$STATE"
-  py_install
+  py_install || die "Не удалось установить Python-модуль"
   conf_load
   os_detect
   local cmd=${1:-}
