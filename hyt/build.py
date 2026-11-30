@@ -13,7 +13,7 @@ def replace_once(text, old, new):
 def func(text, name):
     lines = text.splitlines(keepends=True)
     start = next(i for i, line in enumerate(lines) if line.startswith(name + "() {"))
-    if lines[start].rstrip().endswith("}"):
+    if re.search(r"}\s*(?:#.*)?$", lines[start]):
         return lines[start]
     end = next(i for i in range(start+1, len(lines)) if lines[i].rstrip() == "}")
     return "".join(lines[start:end+1])
@@ -37,9 +37,11 @@ def main():
     # Firewall and update ownership is handled by the edition-specific code.
     for name in ("fw_open","fw_close","self_update","verify_script"):
         core = replace_once(core,func(core,name),"")
+    core = core.replace("ufw status 2>/dev/null", "LC_ALL=C ufw status 2>/dev/null")
     srv = read("src/lib/server.sh")
     srv = replace_once(srv, 'fw_open 80/tcp "$PORT/tcp" "$PORT/udp"; ok', 'fw_open 80/tcp "$PORT/tcp" "$PORT/udp" || die "Не удалось открыть порты"; ok')
     srv = replace_once(srv, 'fw_close "$(srv_port)/tcp" "$(srv_port)/udp"', 'fw_close "$(srv_port)/tcp" "$(srv_port)/udp" 80/tcp || return 1')
+    srv = replace_once(srv, "pkg_install qrencode || true", "pkg_install qrencode || return 1")
     gw = read("src/lib/gateway.sh")
     names = """onoff ep_host ep_info doh_name ru_dns_name dns_explain_tunnel dns_explain_ru pick_doh v_ru_custom pick_ru_dns gw_exit_ip gw_apply gw_set gw_guard ru_count ru_fetch ru_active_dir ru_gc ru_download ru_update ru_enable ru_disable norm_dom ru_exc_change ru_exc_add ru_exc_del ru_exc_list ru_status tunnel_alive watchdog endpoint_rollback gw_repin udp_works gw_udp sb_install sb_version gw_update_client gw_update_singbox""".split()
     shared = "\n".join(func(gw,n) for n in names)

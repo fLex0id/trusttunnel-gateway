@@ -220,9 +220,10 @@ hy_pkgs() {
   case $PM in
     apt) pkg_install python3 python3-venv openssl ca-certificates curl tar gnupg nftables iproute2 qrencode util-linux || return 1 ;;
     dnf) pkg_install epel-release || true
-         pkg_install python3 openssl ca-certificates curl tar gnupg2 nftables iproute qrencode util-linux policycoreutils || return 1 ;;
+         pkg_install python3 openssl ca-certificates tar gnupg2 nftables iproute qrencode util-linux policycoreutils || return 1 ;;
     *) return 1 ;;
   esac
+  command -v curl >/dev/null || pkg_install curl || return 1
   local m; for m in python3 openssl curl gpg nft ss ip flock qrencode; do command -v "$m" >/dev/null || return 1; done
 }
 hy_import() {
@@ -254,7 +255,7 @@ hy_user_change() {
 }
 gw_install() {
   local host port mode names cert key cmode=external v
-  host=$(cf HY_HOST); port=$(cf HY_PORT 4433); mode=$(cf HY_MODE salamander)
+  host=$(cf HY_HOST); port=$(cf HY_PORT 4433); mode=$(cf HY_MODE)
   host=${HY_HOST:-$host}; port=${HY_PORT:-$port}; mode=${HY_MODE:-$mode}
   ask host "Домен Hysteria2-шлюза" "" "" "Требуется FQDN" v_domain
   host=$(norm_domain "$host")
@@ -263,16 +264,20 @@ gw_install() {
   port=$((10#$port))
   choose mode "Обфускация" salamander "salamander|Salamander|" "none|Без обфускации|"
   [[ $mode == salamander || $mode == none ]] || die "Неверный режим"
-  if [[ -n $(ss -H -lun "sport = :$port") ]] && [[ $(role) != gateway ]]; then die "UDP/$port занят"; fi
-  names=${HY_CLIENTS:-phone}
+  if [[ -n $(cf HY_PORT) && $(cf HY_PORT) != "$port" ]]; then die "Изменение порта существующей установки не поддерживается"; fi
+  if [[ -n $(ss -H -lun "sport = :$port") ]] && [[ $(cf HY_PORT) != "$port" ]]; then die "UDP/$port занят"; fi
+  names=${HY_CLIENTS:-}
   ask names "Клиенты через пробел" phone "" "Латиница, цифры, . _ -" v_users
   hy_pkgs || die "Не удалось установить зависимости"
-  if [[ -f $ETC/endpoint.json && -z ${TT_KEY:-} ]] && yesno "Сохранить существующий сервер TrustTunnel?" y; then :; else hy_import || die "Некорректный ключ"; fi
+  if [[ -f $ETC/endpoint.json ]]; then
+    [[ -z ${TT_KEY:-} ]] || die "Для смены сервера используйте hyt endpoint"
+  else hy_import || die "Некорректный ключ"; fi
   # Endpoint pinning is mandatory, only the configured TrustTunnel IPv4 addresses are allowed.
   py ep pin || die "Не удалось определить IPv4 сервера"
   cert=${HY_CERT:-$(cf HY_CERT "/etc/letsencrypt/live/$host/fullchain.pem")}
   key=${HY_KEY:-$(cf HY_KEY "/etc/letsencrypt/live/$host/privkey.pem")}
   cmode=$(cf HY_CERT_MODE external)
+  [[ $cert == /* && $key == /* ]] || die "Укажите абсолютные пути сертификата и ключа"
   if [[ ! -r $cert || ! -r $key ]]; then
     [[ -z ${HY_CERT:-} && -z ${HY_KEY:-} ]] || die "Не найден указанный сертификат/ключ"
     [[ -z $(ss -H -ltn 'sport = :80') ]] || die "TCP/80 занят — укажите HY_CERT и HY_KEY существующего сертификата"
@@ -287,11 +292,13 @@ gw_install() {
   getent group ttclient >/dev/null || groupadd -r ttclient || die "groupadd ttclient"
   id ttclient >/dev/null 2>&1 || useradd -r -g ttclient -d /nonexistent -s /sbin/nologin -M ttclient || die "useradd ttclient"
   if [[ ! -x $SB_BIN ]]; then sb_install "$SB_PINNED" || die "sing-box не установлен"; fi
+  [[ $(id -gn sing-box) == sing-box && $(id -gn ttclient) == ttclient ]] || die "Неверные группы сервисных пользователей"
   if [[ ! -x $TTC_DIR/trusttunnel_client ]]; then bin_install client "$TTC_PINNED" || die "TrustTunnel client не установлен"; fi
   DOH=${DOH:-quad9}; DOH_URL=${DOH_URL:-}; RU_DNS=${RU_DNS:-yandex-doh}; RU_DNS_CUSTOM=${RU_DNS_CUSTOM:-}
   conf_set ROLE gateway HY_HOST "$host" HY_PORT "$port" HY_MODE "$mode" HY_CERT "$cert" HY_KEY "$key" HY_CERT_MODE "$cmode" PIN_MODE pin DOH "$DOH" DOH_URL "$DOH_URL" RU_DNS "$RU_DNS" RU_DNS_CUSTOM "$RU_DNS_CUSTOM" RU_DIRECT "$(cf RU_DIRECT 0)" RU_GUARD 1 RU_GEOIP 0 RU_SUFFIX 1 UDP_MODE tunnel LOG_LEVEL warn || die "Не удалось сохранить настройки"
   # shellcheck disable=SC2086
   py hy init $names || die "Не удалось создать клиентов"
+  systemctl is-active --quiet sing-box || { if [[ -f $HY_CONFIG ]]; then systemctl start trusttunnel-client sing-box || die "Не удалось возобновить службы"; fi; }
   gw_apply || die "Шлюз не запустился; журнал $LOG"
   fw_open "$port/udp" || { systemctl stop sing-box; die "Не удалось открыть UDP/$port"; }
   systemctl enable --now tt-watchdog.timer hyt-cert.timer || die "Таймеры не запустились"
@@ -351,7 +358,7 @@ hyt_usage() {
   cat <<EOF
 hyt $SELF_VERSION · Hysteria2 + TrustTunnel
   install [server|gateway]   установка на свободном VPS
-  status | apply | update | version
+  status | apply | update | components | version
   server: add NAME | del NAME | users | key NAME | link NAME
   gateway: add NAME | del NAME | list | show NAME | qr NAME
            obfs salamander|none | endpoint | repin | ru status|update|enable|disable
@@ -363,8 +370,18 @@ need_role() { [[ $(role) == "$1" ]] || die "Команда для роли $1"; 
 main() {
   local cmd=${1:-install} r=${2:-}
   [[ $cmd == version || $cmd == --version ]] && { echo "hyt $SELF_VERSION"; return; }
+  [[ $cmd == help || $cmd == --help || $cmd == -h ]] && { hyt_usage; return; }
   [[ $EUID == 0 ]] || die "Нужны права root"
   # Shared paths are intentional. Never adopt or overwrite existing tt/mods implicitly.
+  if [[ $cmd == guard || $cmd == guard-sb ]]; then :
+  else
+  if [[ $cmd == apply && ${HYT_INHERITED_LOCK:-0} == 1 && /proc/self/fd/9 -ef /run/hyt.lock ]]; then
+    flock -n 9 || return 1
+  else
+    exec 9>/run/hyt.lock
+    if [[ $cmd == watchdog ]]; then flock -n 9 || return 0; else flock -w 120 9 || die "hyt занят"; fi
+  fi
+  fi
   conf_load
   if [[ $(cf EDITION) != hyt ]]; then
     [[ ! -e $CONF && ! -e /usr/local/sbin/tt && ! -e /usr/local/sbin/tt-hy2 && ! -e /usr/local/sbin/tt-ovpn &&
@@ -377,18 +394,13 @@ main() {
     guard) [[ $(role) == gateway && $(cf EDITION) == hyt ]] && gw_guard; return ;;
     guard-sb) [[ $(role) == gateway && $(cf EDITION) == hyt ]] && hy_guard; return ;;
   esac
-  if [[ $cmd == apply && ${HYT_INHERITED_LOCK:-0} == 1 && /proc/self/fd/9 -ef /run/hyt.lock ]]; then
-    flock -n 9 || return 1
-  else
-    exec 9>/run/hyt.lock
-    if [[ $cmd == watchdog ]]; then flock -n 9 || return 0; else flock -w 120 9 || die "hyt занят"; fi
-  fi
   os_detect
   install -d -m 700 "$ETC" && install -d -m 755 "$STATE" && touch "$LOG" && chmod 600 "$LOG" || die "Не удалось подготовить каталоги"
   if [[ $cmd == install ]]; then
     [[ -d /run/systemd/system ]] || die "Требуется systemd"
     [[ -n $PM ]] || die "Требуется Debian/Ubuntu или Rocky Linux"
-    pkg_install python3 curl ca-certificates || die "Не удалось установить базовые зависимости"
+    pkg_install python3 ca-certificates || die "Не удалось установить базовые зависимости"
+    command -v curl >/dev/null || pkg_install curl || die "Не удалось установить curl"
     if [[ -z $(role) ]]; then
       choose r "Роль VPS" server "server|TrustTunnel сервер за рубежом|" "gateway|Hysteria2 шлюз|"
       [[ $r == server || $r == gateway ]] || die "Неверная роль"
@@ -398,11 +410,15 @@ main() {
   fi
   py_install || die "Не удалось установить Python-модуль"
   conf_load
+  if [[ $(role) == gateway && $cmd != install && $cmd != enable && $cmd != disable && $cmd != status && $cmd != list && $cmd != show && $cmd != qr && $cmd != help ]]; then
+    systemctl is-active --quiet sing-box || die "Шлюз остановлен; сначала hyt enable"
+  fi
   case $cmd in
     install) if [[ $(role) == server ]]; then srv_install; else gw_install; fi ;;
     status) if [[ $(role) == server ]]; then srv_status; else gw_status; fi ;;
     apply) role_apply ;;
     update) self_update ;;
+    components) if [[ $(role) == server ]]; then srv_update; else gw_update_client && gw_update_singbox; fi ;;
     users) need_role server; users_table ;;
     key) need_role server; creds exists "$r" || die "Нет пользователя"; gw_key "$r" ;;
     link) need_role server; show_user "$r" ;;
