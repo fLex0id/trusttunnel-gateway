@@ -102,7 +102,7 @@ EOF
   cat >"$d/sing-box.service" <<EOF
 [Unit]
 Description=sing-box (шлюз TrustTunnel)
-After=network-online.target trusttunnel-client.service
+After=network-online.target trusttunnel-client.service firewalld.service
 Wants=network-online.target trusttunnel-client.service
 
 [Service]
@@ -112,6 +112,7 @@ StateDirectory=sing-box
 WorkingDirectory=/var/lib/sing-box
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+ExecStartPre=+$BIN rules up
 ExecStartPre=$SB_BIN check -c /etc/sing-box/config.json
 ExecStart=$SB_BIN -D /var/lib/sing-box -c /etc/sing-box/config.json run
 Restart=on-failure
@@ -539,7 +540,7 @@ ru_status() {
 tunnel_alive() { # по IP, без DNS: любой HTTP-ответ — туннель работает
   local u c
   for u in https://1.1.1.1/cdn-cgi/trace https://9.9.9.9/; do
-    c=$(curl -s -o /dev/null -w '%{http_code}' -m 12 -x "socks5h://127.0.0.1:$SOCKS_PORT" "$u" 2>/dev/null)
+    c=$(curl -q -s --noproxy '' -o /dev/null -w '%{http_code}' -m 12 -x "socks5h://127.0.0.1:$SOCKS_PORT" "$u" 2>/dev/null)
     [[ -n $c && $c != 000 ]] && return 0
   done
   return 1

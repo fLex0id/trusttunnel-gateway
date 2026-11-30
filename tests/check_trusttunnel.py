@@ -30,6 +30,8 @@ MARKER = b"tt-smoke-ok"
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
+        self.send_header("Content-Length", str(len(MARKER)))
+        self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(MARKER)
 
