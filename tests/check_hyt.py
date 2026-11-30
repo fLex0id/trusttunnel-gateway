@@ -82,7 +82,7 @@ gw_guard && hy_guard && hy_guard
     generated=json.loads(cfg.read_text())
     assert len(generated["inbounds"])==2 and all(i["type"]!="tproxy" for i in generated["inbounds"])
     assert ("obfs" in generated["inbounds"][0])==(mode=="salamander")
-    import io, contextlib
+    import io
     out=io.StringIO()
     with contextlib.redirect_stdout(out): tt.hy_cmd(["uri","ci"])
     uri=urlsplit(out.getvalue().strip())
@@ -147,6 +147,11 @@ gw_guard && hy_guard && hy_guard
         stop(endpoint)
         assert client_curl("http://"+ORIGIN+":18081/",11086,5).returncode!=0,"fallback leak"
         assert client_curl("http://direct.test:18082/marker",11086).stdout==MARKER
+        # Query fresh names after the upstream is down: foreign DoH must not fall back to direct.
+        for proto in ([], ["+tcp"]):
+            foreign=subprocess.run(ns(CLIENT_NS,"dig","@127.0.0.1","-p","1053","uncached-foreign.test","A","+short","+time=2","+tries=1",*proto),capture_output=True,timeout=5)
+            assert b"203.0.113.8" not in foreign.stdout, "DNS direct fallback"
+        print("HYT remote DNS fallback denied: OK",flush=True)
     print("HYT revocation and no foreign fallback, direct remains: OK",flush=True)
 
 
@@ -214,7 +219,7 @@ def main(bins, mode):
                     "DOH":"custom","DOH_URL":"https://"+ORIGIN+":18444/dns-query",
                     "RU_DNS":"custom","RU_DNS_CUSTOM":ORIGIN,"HY_HOST":"vpn.test","HY_PORT":"18446",
                     "HY_CERT":pem,"HY_KEY":key,"HY_MODE":mode}
-        import io, contextlib
+        import io
         out=io.StringIO()
         raw_export=subprocess.check_output([endpoint,str(d/"vpn.toml"),str(d/"hosts.toml"),"-c","ci","-a","127.0.0.1:18443","--format","toml"],text=True,timeout=20)
         orig_stdin=sys.stdin

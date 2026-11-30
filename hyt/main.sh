@@ -63,7 +63,7 @@ fw_close() {
           while read -r n; do
             [[ -n $n ]] || continue
             ufw --force delete "$n" >>"$LOG" 2>&1 || requested=0
-          done < <(LC_ALL=C ufw status numbered | awk -v tag="hyt-${p//\//-}" '$0 ~ ("# " tag "$") {x=$0; sub(/^\\[[[:space:]]*/,"",x);sub(/\\].*/,"",x);print x}' | sort -rn)
+          done < <(LC_ALL=C ufw status numbered | awk -v tag="hyt-${p//\//-}" '$0 ~ ("# " tag "$") {x=$0; sub(/^\[[[:space:]]*/,"",x);sub(/\].*/,"",x);print x}' | sort -rn)
           if ! LC_ALL=C ufw status | grep -q '^Status: active'; then requested=0; fi
         else requested=0; fi ;;
       *) requested=0 ;;

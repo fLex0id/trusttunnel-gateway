@@ -15,7 +15,8 @@ def func(text, name):
     start = next(i for i, line in enumerate(lines) if line.startswith(name + "() {"))
     if re.search(r"}\s*(?:#.*)?$", lines[start]):
         return lines[start]
-    end = next(i for i in range(start+1, len(lines)) if lines[i].rstrip() == "}")
+    limit = next((i for i in range(start+1, len(lines)) if re.match(r"[A-Za-z_][A-Za-z0-9_]*\(\) \{", lines[i])), len(lines))
+    end = next(i for i in range(limit-1, start, -1) if lines[i].rstrip() == "}")
     return "".join(lines[start:end+1])
 def heredoc(name, text, tag):
     assert tag not in text.splitlines()
