@@ -15,7 +15,6 @@ import ipaddress
 import json
 import os
 import random
-import pathlib
 import re
 import secrets
 import shutil
@@ -590,21 +589,77 @@ PRIVATE_CIDRS = ["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
                  "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16"]
 
 
+def parse_sources(path):
+    out, tags = [], set()
+    for line in read_text(path).splitlines():
+        parts = line.split("#", 1)[0].split()
+        if not parts:
+            continue
+        if len(parts) != 3:
+            die("некорректная строка в " + path)
+        kind, tag, url = parts
+        u = urlsplit(url)
+        if (kind not in ("domain", "ip", "guard") or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,80}", tag)
+                or tag in tags or u.scheme != "https" or not u.hostname or u.username or u.password):
+            die("некорректный источник SRS: " + tag)
+        tags.add(tag)
+        out.append((kind, tag, url))
+    return out
+
+
+def rule_dir(c):
+    generation = c.get("RU_GENERATION", "")
+    if not generation:
+        return RULES_DIR
+    if not re.fullmatch(r"gen-[0-9]{14}-[a-zA-Z0-9]{6}", generation):
+        die("некорректное поколение SRS")
+    return os.path.join(RULES_DIR, generation)
+
+
+def select_sets(sources, c):
+    selected = [(kind, tag, url) for kind, tag, url in sources
+                if kind == "domain" or kind == "ip" and c.get("RU_GEOIP", "0") == "1"
+                or kind == "guard" and c.get("RU_GUARD", "1") == "1"]
+    kinds = {kind for kind, _, _ in selected}
+    if "domain" not in kinds or (c.get("RU_GUARD", "1") == "1" and "guard" not in kinds) or (
+            c.get("RU_GEOIP", "0") == "1" and "ip" not in kinds):
+        die("нет обязательного источника SRS для выбранной политики")
+    return selected
+
+
+def config_overrides(c, args):
+    if len(args) % 2:
+        die("ожидались пары ключ значение")
+    for key, value in zip(args[::2], args[1::2]):
+        if key in ("RU_DIRECT", "RU_SUFFIX", "RU_GEOIP", "RU_GUARD") and value in ("0", "1"):
+            c[key] = value
+        elif key == "RU_GENERATION" and re.fullmatch(r"gen-[0-9]{14}-[a-zA-Z0-9]{6}", value):
+            c[key] = value
+        else:
+            die("некорректный параметр " + key)
+    return c
+
+
 def wanted_sets(args):
-    """Печатает «вид тег url» для наборов, нужных при текущих переключателях (--all — все)."""
+    """Desired sources (not the active manifest), filtered by effective policy."""
     c = load_conf()
-    every = bool(args and args[0] == "--all")
-    for kind, tag, url in RU_SETS:
-        if not every:
-            if kind == "ip" and c.get("RU_GEOIP", "1") != "1":
-                continue
-            if kind == "guard" and c.get("RU_GUARD", "1") != "1":
-                continue
+    if args and args[0] == "--all":
+        c.update(RU_GEOIP="1", RU_GUARD="1")
+        args = args[1:]
+    config_overrides(c, args)
+    sources = parse_sources(RULE_SOURCES) if os.path.exists(RULE_SOURCES) else RU_SETS
+    for kind, tag, url in select_sets(sources, c):
         print("%s %s %s" % (kind, tag, url))
     return 0
 
 
-# ── параметры сервера TrustTunnel (endpoint.json) ────────────────────────────
+def init_sources(args):
+    if not os.path.exists(RULE_SOURCES):
+        write_file(RULE_SOURCES, "# kind tag HTTPS-url; changes become active after tt ru update\n" +
+                   "".join("%s %s %s\n" % row for row in RU_SETS), 0o600)
+    return 0
+
+
 def rule_count(args):
     """Count entries in a decompiled domain/geoip list; reject unexpected selectors."""
     if len(args) != 2 or args[0] not in ("domain", "guard", "ip"):
@@ -957,11 +1012,15 @@ def build_singbox(c):
 
     if c.get("RU_DIRECT") == "1":
         suffix = c.get("RU_SUFFIX", "1") == "1"
-        dom = [t for k, t, _ in RU_SETS if k == "domain"]
-        ipt = [t for k, t, _ in RU_SETS if k == "ip"] if c.get("RU_GEOIP", "0") == "1" else []
-        grd = [t for k, t, _ in RU_SETS if k == "guard"] if c.get("RU_GUARD", "1") == "1" else []
+        directory = rule_dir(c)
+        manifest = os.path.join(directory, "sources.conf")
+        sources = parse_sources(manifest) if c.get("RU_GENERATION") else RU_SETS
+        selected = select_sets(sources, c)
+        dom = [tag for kind, tag, _ in selected if kind == "domain"]
+        ipt = [tag for kind, tag, _ in selected if kind == "ip"]
+        grd = [tag for kind, tag, _ in selected if kind == "guard"]
         for tag in dom + ipt + grd:
-            p = os.path.join(RULES_DIR, tag + ".srs")
+            p = os.path.join(directory, tag + ".srs")
             if not os.path.isfile(p):
                 die("нет списка %s — обновите списки: tt ru update" % tag)
             rule_sets.append({"type": "local", "tag": tag, "format": "binary", "path": p})
@@ -1161,7 +1220,8 @@ def render(args):
     elif what == "client":
         render_client(out)
     elif what == "singbox":
-        write_file(os.path.join(out, "config.json"), json.dumps(build_singbox(load_conf()), indent=2, ensure_ascii=False) + "\n", 0o640)
+        c = config_overrides(load_conf(), args[2:])
+        write_file(os.path.join(out, "config.json"), json.dumps(build_singbox(c), indent=2, ensure_ascii=False) + "\n", 0o640)
     elif what == "wg":
         render_wg(out)
     else:
@@ -1171,7 +1231,7 @@ def render(args):
 
 COMMANDS = {
     "render": render, "creds": creds_cmd, "key-encode": key_encode, "decoy": decoy, "users": users_table,
-    "ep": ep_cmd, "sets": wanted_sets, "rule-count": rule_count,
+    "ep": ep_cmd, "sets": wanted_sets, "sets-init": init_sources, "rule-count": rule_count,
     "domain-normalize": domain_normalize, "domain-change": domain_change, "guard-targets": guard_targets, "next-ip": next_ip, "clients": clients_table, "udp-test": udp_test,
 }
 

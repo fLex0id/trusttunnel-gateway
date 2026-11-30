@@ -385,48 +385,85 @@ ru_fetch() { # url file kind — verify complete SRS, not just its header
   done
   return 1
 }
-ru_download() {
-  local kind tag url dst new old stage sets manifest='' fail=0
+ru_active_dir() {
+  local gen
+  gen=$(cf RU_GENERATION)
+  if [[ -z $gen ]]; then printf '%s\n' "$RULES_DIR"
+  elif [[ $gen =~ ^gen-[0-9]{14}-[a-zA-Z0-9]{6}$ ]]; then printf '%s\n' "$RULES_DIR/$gen"
+  else return 1; fi
+}
+ru_gc() { # keep recent generations and every generation referenced by rollback/config
+  local dir rc active
+  active=$(ru_active_dir) || return 1
+  while IFS= read -r dir; do
+    [[ -n $dir && $dir != "$active" ]] || continue
+    grep -RFq -- "$dir/" "$BK_DIR" /etc/sing-box/config.json 2>/dev/null; rc=$?
+    if (( rc == 1 )); then rm -rf -- "$dir"; fi
+  done < <(find "$RULES_DIR" -mindepth 1 -maxdepth 1 -type d -name 'gen-*' | sort -r | tail -n +13)
+  return 0
+}
+ru_download() { # effective policy overrides (pairs), one immutable generation
+  local kind tag url dst new old stage sets gen active validation fail=0 changed=0
   RU_CHANGED=0
   install -d -m 755 "$RULES_DIR" || return 1
-  sets=$(py sets) || return 1
+  py sets-init || return 1
+  sets=$(py sets "$@") || return 1
   [[ -n $sets ]] || return 1
-  stage=$(mktemp -d "$RULES_DIR/.batch.XXXXXX") || return 1
+  active=$(ru_active_dir) || return 1
+  stage=$(mktemp -d "$RULES_DIR/gen-$(date +%Y%m%d%H%M%S)-XXXXXX") || return 1
+  gen=${stage##*/}
+  printf '%s\n' "$sets" >"$stage/sources.conf" || { rm -rf "${stage:?}"; return 1; }
+  files_equal "$stage/sources.conf" "$active/sources.conf" || changed=1
   while read -r kind tag url; do
-    [[ $tag =~ ^[a-z0-9-]+$ && -n $url ]] || { fail=1; break; }
-    dst=$RULES_DIR/$tag.srs
+    [[ $tag =~ ^[a-z0-9][a-z0-9-]{0,80}$ && $url == https://* ]] || { fail=1; break; }
+    dst=$active/$tag.srs
     if ! new=$(ru_fetch "$url" "$stage/$tag.srs" "$kind"); then
       warn "Не удалось скачать или проверить $tag (подробности: $LOG)"; fail=1; continue
     fi
-    if files_equal "$stage/$tag.srs" "$dst"; then continue; fi
-    if [[ -f $dst ]] && old=$(ru_count "$kind" "$dst"); then
-      if (( new * 2 < old )); then
-        warn "Список $tag уменьшился больше чем вдвое ($old → $new записей)"; fail=1; continue
+    if ! files_equal "$stage/$tag.srs" "$dst"; then
+      changed=1
+      if [[ -f $dst ]] && old=$(ru_count "$kind" "$dst"); then
+        if (( new * 2 < old )); then
+          warn "Список $tag уменьшился больше чем вдвое ($old → $new записей)"; fail=1; continue
+        fi
       fi
     fi
-    manifest+="$tag.srs|$dst|644|root:root|none"$'\n'
     note "  ↓ $tag ($new записей, проверен)"
   done <<<"$sets"
   if (( fail )); then
-    rm -rf "${stage:?}"; warn "Пакет списков отклонён, рабочие файлы не изменены"; return 1
+    rm -rf "${stage:?}"; warn "Пакет отклонён, рабочее поколение не изменено"; return 1
   fi
-  if [[ -n $manifest ]]; then
-    apply_manifest "$stage" "$manifest" true || { rm -rf "${stage:?}"; return 1; }
-    RU_CHANGED=$APPLY_CHANGED
+  chmod 755 "$stage" && chmod 644 "$stage"/*.srs "$stage/sources.conf" || { rm -rf "${stage:?}"; return 1; }
+  validation=$(mktemp -d) || { rm -rf "${stage:?}"; return 1; }
+  if ! py render singbox "$validation" RU_GENERATION "$gen" RU_DIRECT 1 "$@" ||
+     ! "$SB_BIN" check -c "$validation/config.json" >>"$LOG" 2>&1; then
+    rm -rf "${stage:?}" "${validation:?}"; warn "Новый набор не прошёл sing-box check"; return 1
   fi
-  rm -rf "${stage:?}"
-  return 0
+  rm -rf "${validation:?}"
+  if (( ! changed )); then
+    rm -rf "${stage:?}"
+    if (( $# )); then gw_set "$@"; else gw_apply; fi
+    return $?
+  fi
+  command -v restorecon >/dev/null 2>&1 && restorecon -R "$stage" 2>/dev/null || true
+  # Only the config points to the new generation; the running instance sees no mixed batch.
+  if gw_set RU_GENERATION "$gen" "$@"; then
+    RU_CHANGED=1
+    ru_gc
+    return 0
+  fi
+  warn "Поколение не активировано; сохранено для диагностики: $stage"
+  return 1
 }
 ru_update() {
   [[ $(cf RU_DIRECT 0) == 1 ]] || { note "Режим «российские сайты напрямую» выключен — обновлять нечего"; return 0; }
   ru_download || { warn "Обновление списков не выполнено"; return 1; }
-  if (( RU_CHANGED )); then ok "Списки обновлены (sing-box подхватывает их сам)"; else ok "Списки актуальны"; fi
+  if (( RU_CHANGED )); then ok "Новое поколение списков проверено и применено"; else ok "Списки актуальны"; fi
 }
 ru_enable() {
   systemctl is-active --quiet sing-box || die "sing-box не запущен: списки скачиваются через туннель"
   note "Загружаю списки через туннель…"
-  ru_download || die "Не все списки скачались — режим не включён"
-  gw_set RU_DIRECT 1 || die "Режим не включён — прежние настройки возвращены"
+  ru_download RU_DIRECT 1 || die "Режим не включён — прежняя конфигурация сохранена"
   ok "Российские сайты идут напрямую · DNS: $(ru_dns_name "$(cf RU_DNS yandex)" "$(cf RU_DNS_CUSTOM)") · списки обновляются раз в неделю"
 }
 ru_disable() { gw_set RU_DIRECT 0 && ok "Режим выключен: весь трафик идёт через TrustTunnel (списки и исключения сохранены)"; }
@@ -466,13 +503,18 @@ ru_exc_list() {
   printf '  %sВсегда напрямую%s\n' "$c_dim" "$c_0"; if [[ -s $EXC_D ]]; then sed 's/^/    /' "$EXC_D"; else note "    —"; fi
   printf '  %sВсегда через туннель%s\n' "$c_dim" "$c_0"; if [[ -s $EXC_P ]]; then sed 's/^/    /' "$EXC_P"; else note "    —"; fi
 }
-ru_toggle() { # КЛЮЧ
-  local k=$1 v
-  v=$([[ $(cf "$k" 1) == 1 ]] && echo 0 || echo 1)
-  [[ $k == RU_GUARD && $v == 0 ]] && warn "Без защиты заблокированные в РФ сайты на российских адресах пойдут напрямую и могут не открыться"
-  conf_set "$k" "$v"
-  if [[ $(cf RU_DIRECT 0) == 1 && $v == 1 ]]; then ru_download || { conf_set "$k" 0; die "Нужный список не скачался"; }; fi
-  if [[ $(cf RU_DIRECT 0) == 1 ]]; then gw_apply >>"$LOG" 2>&1 || { conf_set "$k" "$((1 - v))"; gw_apply >>"$LOG" 2>&1; die "Не удалось применить"; }; fi
+ru_toggle() {
+  local k=$1 v default=1
+  [[ $k == RU_GEOIP ]] && default=0
+  v=$([[ $(cf "$k" "$default") == 1 ]] && echo 0 || echo 1)
+  [[ $k == RU_GUARD && $v == 0 ]] && warn "Защитный набор выключается по явному запросу"
+  if [[ $(cf RU_DIRECT 0) != 1 ]]; then
+    conf_set "$k" "$v" || return 1
+  elif [[ $v == 1 && $k != RU_SUFFIX ]]; then
+    ru_download "$k" "$v" || die "Нужный список не скачался или не применился"
+  else
+    gw_set "$k" "$v" || die "Не удалось применить"
+  fi
   ok "Готово"
 }
 ru_status() {
@@ -482,7 +524,12 @@ ru_status() {
   kv "Домены .ru .su .рф" "$(onoff "$(cf RU_SUFFIX 1)")"
   kv "IP-адреса России" "$(onoff "$(cf RU_GEOIP 0)")"
   kv "Защита заблокированных" "$(onoff "$(cf RU_GUARD 1)")"
-  compgen -G "$RULES_DIR/*.srs" >/dev/null && kv "Списки" "$(find "$RULES_DIR" -maxdepth 1 -name '*.srs' | wc -l) шт., обновлены $(date -r "$(ls -t "$RULES_DIR"/*.srs | head -1)" '+%d.%m %H:%M') · раз в неделю"
+  local directory
+  directory=$(ru_active_dir) || return 1
+  if compgen -G "$directory/*.srs" >/dev/null; then
+    kv "Поколение" "${directory##*/}"
+    kv "Списки" "$(find "$directory" -maxdepth 1 -name '*.srs' | wc -l) шт., обновлены $(date -r "$directory" '+%d.%m %H:%M') · раз в неделю"
+  fi
   return 0
 }
 
