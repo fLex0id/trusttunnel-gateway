@@ -103,15 +103,15 @@ def setup_network(directory):
         path.write_bytes(key)
         path.chmod(0o600)
         pub = subprocess.check_output(["wg", "pubkey"], input=key, timeout=5).decode().strip()
-        keys.append((str(path), pub))
+        keys.append((key, pub))
     run("ip", "link", "add", "wg0", "type", "wireguard")
-    run("wg", "set", "wg0", "private-key", keys[0][0], "listen-port", "51820",
-        "peer", keys[1][1], "allowed-ips", "10.11.42.2/32")
+    run("wg", "set", "wg0", "private-key", "/dev/stdin", "listen-port", "51820",
+        "peer", keys[1][1], "allowed-ips", "10.11.42.2/32", input=keys[0][0])
     run("ip", "address", "add", "10.11.42.1/24", "dev", "wg0")
     run("ip", "link", "set", "wg0", "up")
     run(*ns(CLIENT_NS, "ip", "link", "add", "wg0", "type", "wireguard"))
-    run(*ns(CLIENT_NS, "wg", "set", "wg0", "private-key", keys[1][0], "peer", keys[0][1],
-            "endpoint", "198.51.100.1:51820", "allowed-ips", "0.0.0.0/0"))
+    run(*ns(CLIENT_NS, "wg", "set", "wg0", "private-key", "/dev/stdin", "peer", keys[0][1],
+            "endpoint", "198.51.100.1:51820", "allowed-ips", "0.0.0.0/0"), input=keys[1][0])
     run(*ns(CLIENT_NS, "ip", "address", "add", "10.11.42.2/24", "dev", "wg0"))
     run(*ns(CLIENT_NS, "ip", "link", "set", "wg0", "up"))
     run(*ns(CLIENT_NS, "ip", "route", "add", "default", "dev", "wg0"))
