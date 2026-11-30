@@ -6,6 +6,7 @@ on:
       - 'tests/check_openvpn.py'
       - 'tests/check_gateway.py'
       - 'tests/test_ovpn_update.sh'
+      - 'tests/check_ovpn_install.sh'
       - '.github/workflows/ovpn.yml'
   push:
     branches: [main]
@@ -14,6 +15,7 @@ on:
       - 'tests/check_openvpn.py'
       - 'tests/check_gateway.py'
       - 'tests/test_ovpn_update.sh'
+      - 'tests/check_ovpn_install.sh'
       - '.github/workflows/ovpn.yml'
 permissions:
   contents: read
@@ -28,8 +30,12 @@ jobs:
           test "$(cat extras/OVPN_VERSION)" = "$(bash extras/tt-ovpn.sh --version)"
           bash tests/test_ovpn_update.sh
   openvpn:
-    name: OpenVPN TCP + реальный TrustTunnel
-    runs-on: ubuntu-latest
+    name: OpenVPN TCP + TrustTunnel (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - name: Официальные бинарники и проверка GPG
@@ -71,6 +77,8 @@ jobs:
           install -m 755 sing-box-1.14.6-linux-amd64/sing-box sing-box
           cd "$GITHUB_WORKSPACE"
           sudo unshare -n -m --propagation private bash -c 'set -e; ip link set lo up; python3 tests/check_openvpn.py "$1"' check "$RUNNER_TEMP/tt-bins"
+      - name: Реальная установка systemd и управление клиентами
+        run: sudo env GITHUB_ACTIONS=true bash tests/check_ovpn_install.sh
   publish:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [syntax, openvpn]

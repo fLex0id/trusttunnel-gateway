@@ -99,6 +99,11 @@ def setup_network(directory, transport="wireguard"):
     # TrustTunnel monitors default-route availability; this route stays isolated.
     run("ip", "route", "add", "default", "via", ORIGIN, "dev", "tte0")
     if transport == "openvpn":
+        run("ip", "-6", "address", "add", "2001:db8:1::1/64", "dev", "ttc0", "nodad")
+        run(*ns(CLIENT_NS, "ip", "-6", "address", "add", "2001:db8:1::2/64", "dev", "ttc1", "nodad"))
+        run(*ns(CLIENT_NS, "ip", "-6", "route", "add", "default", "via", "2001:db8:1::1"))
+        run("ip", "-6", "address", "add", "2001:db8:2::1/64", "dev", "tte0", "nodad")
+        run(*ns(ORIGIN_NS, "ip", "-6", "address", "add", "2001:db8:2::2/64", "dev", "tte1", "nodad"))
         run(*ns(CLIENT_NS, "ip", "route", "add", "default", "via", "198.51.100.1"))
         run("sysctl", "-qw", "net.ipv4.ip_forward=0", "net.ipv6.conf.all.forwarding=0")
         return

@@ -32,6 +32,7 @@ tproxy_port() {
 check_base() {
   [[ -f $TT_CONF && $(conf_value "$TT_CONF" ROLE) == gateway ]] || die "Сначала установите шлюз TrustTunnel Gateway 3.1.x (tt.sh)"
   [[ -x /usr/local/sbin/tt && -f $SB_CONF ]] || die "Нет установленного шлюза"
+  systemctl is-active --quiet sing-box && systemctl is-active --quiet trusttunnel-client || die "Сначала запустите основной шлюз (sing-box и trusttunnel-client)"
   [[ $(sysctl -n net.ipv4.ip_forward) == 0 ]] || die "Требуется net.ipv4.ip_forward=0 (выделенный TPROXY-шлюз)"
   tproxy_port >/dev/null || die "Не найден совместимый TPROXY inbound"
   nft list table inet tt_guard >/dev/null || die "Нет защитной таблицы TrustTunnel tt_guard"
@@ -272,7 +273,7 @@ install_mod() {
   local host=${1:-} port=${2:-8443} name=${3:-iphone}
   check_base
   if [[ -f $DIR/server.conf ]]; then
-    die "Мод уже настроен; используйте tt-ovpn enable/status/update"
+    die "Мод уже настроен; используйте tt-ovpn enable/status/update или bash tt-ovpn.sh resume"
   fi
   [[ ! -e $DIR ]] || die "Незавершённая установка в $DIR. Не перезаписываю PKI."
   [[ ! -e $BIN ]] || die "$BIN уже существует; проверьте предыдущую установку"
@@ -294,6 +295,21 @@ install_mod() {
   printf '%s\n' "$port" >"$DIR/port"
   render_server "$port"
   add_client "$name"
+  activate_mod
+  
+  note "OpenVPN TCP: $host:$port; профиль $DIR/profiles/$name.ovpn"
+  note "WireGuard не изменён. Откройте TCP $port в файрволе хостера, если требуется."
+}
+activate_mod() {
+  local port
+  check_base
+  check_openvpn
+  [[ -f $DIR/server.conf && -f $DIR/pki/ca.crt && -f $DIR/pki/tt-ovpn-server.crt && -f $DIR/pki/tt-ovpn-server.key && -f $DIR/pki/tls-crypt.key ]] || die "PKI не завершён; конфигурацию не перезаписываю"
+  port=$(cat "$DIR/port")
+  valid_port "$port" || die "Некорректный порт"
+  if [[ -e $BIN ]]; then
+    [[ $("$BIN" --version) == "$OVPN_VERSION" ]] || die "Установлена другая версия; используйте её команду update"
+  fi
   install -m 0755 "$SELF" "$BIN.new"
   mv -f "$BIN.new" "$BIN"
   command -v restorecon >/dev/null && restorecon -RF "$DIR" "$BIN" || true
@@ -304,8 +320,6 @@ install_mod() {
     systemctl disable --now "$UNIT" "$TIMER" || true
     die "OpenVPN не прошёл запуск; PKI сохранён. journalctl -u $UNIT -n 50"
   fi
-  note "OpenVPN TCP: $host:$port; профиль $DIR/profiles/$name.ovpn"
-  note "WireGuard не изменён. Откройте TCP $port в файрволе хостера, если требуется."
 }
 download() {
   curl -q -fsSL --proto '=https' --proto-redir '=https' --retry 2 --connect-timeout 15 --max-time 120 -o "$2" "$1"
@@ -368,6 +382,7 @@ main() {
   exec 9>/run/tt-ovpn.lock; flock -n 9 || die "Другая операция уже выполняется"
   case ${1:-} in
     install) install_mod "${2:-}" "${3:-8443}" "${4:-iphone}" ;;
+    resume) activate_mod ;;
     add) add_client "${2:-}" ;;
     show) valid_name "${2:-}" || die "Укажите имя"; [[ -f $DIR/ccd/$2 ]] || die "Профиль не активен"; cat "$DIR/profiles/$2.ovpn" ;;
     revoke) valid_name "${2:-}" || die "Укажите имя"; [[ -f $DIR/ccd/$2 ]] || die "Нет клиента"; rm -f "$DIR/ccd/$2" "$DIR/profiles/$2.ovpn"; if systemctl is-active --quiet "$UNIT"; then systemctl restart "$UNIT"; healthy; fi; note "Клиент отключён; его имя повторно не используется" ;;
@@ -375,7 +390,7 @@ main() {
     enable) check_base; firewall_open "$(cat "$DIR/port")"; systemctl enable --now "$UNIT" "$TIMER"; healthy ;;
     disable) systemctl disable --now "$TIMER" "$UNIT"; note "OpenVPN выключен; WireGuard не изменён" ;;
     update) update_mod ;;
-    *) printf '%s\n' "tt-ovpn install [host] [port=8443] [client=iphone]" "tt-ovpn add NAME | show NAME | revoke NAME | status | enable | disable | update" ;;
+    *) printf '%s\n' "tt-ovpn install [host] [port=8443] [client=iphone]" "tt-ovpn add NAME | show NAME | revoke NAME | status | enable | disable | update | resume" ;;
   esac
 }
 [[ ${BASH_SOURCE[0]} != "$0" ]] || main "$@"

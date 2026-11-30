@@ -41,11 +41,14 @@ rules
     else:
         raise RuntimeError("OpenVPN route did not appear")
     print("OpenVPN TCP authenticated client, redirected IPv4: OK", flush=True)
-    ipv6 = subprocess.run(["ip", "netns", "exec", CLIENT_NS, "ip", "-j", "-6", "route", "get", "2001:db8::1"],
+    ipv6 = subprocess.run(["ip", "netns", "exec", CLIENT_NS, "ip", "-j", "-6", "route", "get", "2001:db8:2::2"],
                           capture_output=True, text=True, timeout=3)
     if ipv6.returncode == 0:
         assert json.loads(ipv6.stdout)[0].get("dev", "").startswith("tun"), ipv6.stdout
-    print("IPv6: no physical route bypass", flush=True)
+    blocked = subprocess.run(["ip", "netns", "exec", CLIENT_NS, "ping", "-6", "-c", "1", "-W", "1",
+                              "2001:db8:2::2"], capture_output=True, timeout=4)
+    assert blocked.returncode != 0, "IPv6 bypass"
+    print("IPv6 with physical default route: no bypass", flush=True)
     result = subprocess.run(["ip", "netns", "exec", CLIENT_NS, "curl", "-q", "--proxy", "", "-fsS",
                              "--max-time", "2", "http://10.11.43.1:18445/"], capture_output=True, timeout=4)
     assert result.returncode != 0
