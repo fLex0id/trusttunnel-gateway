@@ -130,7 +130,7 @@ gw_guard && hy_guard && hy_guard
     new=tt.build_singbox(tt.load_conf())
     for resolver in new["dns"]["servers"]:
         if resolver["tag"]=="dns-remote": resolver["tls"]["certificate_path"]=pem
-    cfg.write_text(json.dumps(new)); stop(h)
+    cfg.write_text(json.dumps(new)); stop(c); stop(h)
     stack.enter_context(process([str(binpath),"run","-c",str(cfg)],d/"revoked-server.log",
                                     user=user.pw_uid,group=user.pw_gid,cwd=str(d)))
     time.sleep(.5)
