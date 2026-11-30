@@ -93,3 +93,13 @@ MIT. TrustTunnel, sing-box и WireGuard распространяются под 
 ### Экспериментальный вход Hysteria2 UDP
 
 [Отдельный мод tt-hy2.sh с Salamander](extras/README-HY2.md), использующий исходную политику шлюза v3.1.x. Независимая служба и обновления.
+
+### Полная редакция Hysteria2 + TrustTunnel (hyt)
+
+[Установка двух серверов одним hyt.sh](hyt/README.md). UDP/4433, выбор Salamander, QR, оригинальная политика DNS/SRS. Отдельный prerelease; существующий tt не заменяется.
+
+```bash
+curl -fLO https://github.com/fLex0id/trusttunnel-gateway/releases/download/hyt-v1.0.0/hyt.sh
+curl -fLO https://github.com/fLex0id/trusttunnel-gateway/releases/download/hyt-v1.0.0/hyt.sh.sha256
+sha256sum -c hyt.sh.sha256 && bash hyt.sh install
+```

@@ -1,0 +1,110 @@
+name: hyt standalone release
+on:
+  pull_request:
+    paths: ['hyt/**','tests/check_hyt*','tests/test_hyt*','.github/workflows/hyt.yml','src/**']
+  push:
+    branches: [main]
+    paths: ['hyt/**','tests/check_hyt*','tests/test_hyt*','.github/workflows/hyt.yml','src/**']
+permissions:
+  contents: read
+jobs:
+  syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          python3 hyt/build.py
+          bash -n dist/hyt.sh
+          test "$(bash dist/hyt.sh version)" = "hyt $(cat hyt/VERSION)"
+          bash tests/test_hyt.sh
+      - name: Rocky Linux 9 and 10, Debian 13
+        run: |
+          for os in rockylinux:9 rockylinux:10 debian:13; do
+            docker run --rm -v "$PWD:/src:ro" "$os" bash -c 'set -e; if command -v dnf; then dnf -qy install python3 util-linux iproute nftables; else apt-get update -qq && apt-get install -y -qq python3 util-linux iproute2 nftables; fi; cp -a /src /tmp/project; cd /tmp/project; python3 hyt/build.py; bash -n dist/hyt.sh; bash tests/test_hyt.sh'
+          done
+  integration:
+    name: hyt full integration (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Официальные бинарники и проверка GPG
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/tt-bins/server" "$RUNNER_TEMP/tt-bins/client"
+          curl -q -fsSL --retry 3 --retry-all-errors --proto '=https' --proto-redir '=https' --max-time 180 -o "$RUNNER_TEMP/tt-bins/server.tar.gz" https://github.com/TrustTunnel/TrustTunnel/releases/download/v1.3.1/trusttunnel-v1.3.1-linux-x86_64.tar.gz
+          curl -q -fsSL --retry 3 --retry-all-errors --proto '=https' --proto-redir '=https' --max-time 180 -o "$RUNNER_TEMP/tt-bins/client.tar.gz" https://github.com/TrustTunnel/TrustTunnelClient/releases/download/v1.3.0/trusttunnel_client-v1.3.0-linux-x86_64.tar.gz
+          cd "$RUNNER_TEMP/tt-bins"
+          echo '29fd330eafab37eb8ab668dcbd57aa8f99b46e26b268e5dc9b416a483fadca97  server.tar.gz' | sha256sum -c
+          echo '99e764bb2c080f7a60c441b51ad75fa7ec00e6c8a80afe36030af37201ba32f7  client.tar.gz' | sha256sum -c
+          tar -xzf server.tar.gz -C server
+          tar -xzf client.tar.gz -C client
+          export GNUPGHOME="$(mktemp -d)"
+          chmod 700 "$GNUPGHOME"
+          gpg --batch --import "$GITHUB_WORKSPACE/src/keys/adguard-trusttunnel.asc"
+          gpg --batch --with-colons --fingerprint | grep -q '28645AC9776EC4C00BCE2AFC0FE641E7235E2EC6'
+          for binary in trusttunnel_endpoint trusttunnel_client; do
+            path="$(find . -type f -name "$binary" -print -quit)"
+            test -n "$path"
+            gpg --batch --verify "$path.sig" "$path"
+            install -m 755 "$path" "$RUNNER_TEMP/tt-bins/$binary"
+          done
+          rm -rf "$GNUPGHOME"
+      - name: Full Hysteria2 + TrustTunnel + DNS integration
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends nftables iproute2 dnsutils libcap2-bin qrencode
+          id ttclient >/dev/null 2>&1 || sudo useradd -r -M -s /usr/sbin/nologin ttclient
+          getent group sing-box >/dev/null || sudo groupadd -r sing-box
+          id sing-box >/dev/null 2>&1 || sudo useradd -r -M -g sing-box -s /usr/sbin/nologin sing-box
+          python3 hyt/build.py
+          curl -q -fsSL --retry 3 --retry-all-errors --max-time 180 -o "$RUNNER_TEMP/tt-bins/sb.tgz" https://github.com/SagerNet/sing-box/releases/download/v1.14.6/sing-box-1.14.6-linux-amd64.tar.gz
+          cd "$RUNNER_TEMP/tt-bins"
+          echo '273e16c1c7881bee94d71e2e38f5bbb5e14971995fd8dd4e145394bf6d23311b  sb.tgz' | sha256sum -c
+          tar -xzf sb.tgz
+          install -m 755 sing-box-1.14.6-linux-amd64/sing-box sing-box
+          cd "$GITHUB_WORKSPACE"
+          sudo unshare -n -m --propagation private bash -c 'set -e; ip link set lo up; python3 tests/check_hyt.py "$1" salamander' check "$RUNNER_TEMP/tt-bins"
+      - name: Independent unobfuscated transport test
+        run: sudo unshare -n -m --propagation private bash -c 'set -e; ip link set lo up; python3 tests/check_hyt.py "$1" none' check "$RUNNER_TEMP/tt-bins"
+      - name: Systemd and firewall lifecycle
+        run: sudo env GITHUB_ACTIONS=true bash tests/check_hyt_install.sh "$RUNNER_TEMP/tt-bins"
+      - name: Foreign role clean installation
+        run: sudo env GITHUB_ACTIONS=true bash tests/check_hyt_server.sh
+  second-pass:
+    needs: [syntax, integration]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rebuild and independently repeat original regressions
+        run: |
+          python3 hyt/build.py
+          python3 build.py
+          bash -n dist/hyt.sh
+          bash tests/test_hyt.sh
+          python3 -m unittest discover -s tests -p 'test_*.py'
+          cd dist
+          sha256sum -c hyt.sh.sha256
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [syntax, integration, second-pass]
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 hyt/build.py
+          version="$(cat hyt/VERSION)"
+          tag="hyt-v$version"
+          if gh release view "$tag" >/dev/null 2>&1; then exit 0; fi
+          cd dist
+          sha256sum -c hyt.sh.sha256
+          gh release create "$tag" hyt.sh hyt.sh.sha256 --target "$GITHUB_SHA" --title "Hysteria2 + TrustTunnel standalone $version" --prerelease --latest=false --notes "Standalone two-role edition; UDP/4433, optional Salamander, original split DNS/SRS, verified key import and independent update."
