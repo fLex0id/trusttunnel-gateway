@@ -258,9 +258,9 @@ firewall_open() {
   fi
 }
 healthy() {
-  local port i
+  local port _i
   port=$(cat "$DIR/port") || return 1
-  for i in {1..15}; do
+  for _i in {1..15}; do
     if systemctl is-active --quiet "$UNIT" && ip link show "$IFACE" >/dev/null 2>&1 &&
        [[ -n $(ss -Hlnpt "sport = :$port") ]] &&
        nft list table ip tt_ovpn >/dev/null && nft list table inet tt_ovpn_filter >/dev/null; then return 0; fi
