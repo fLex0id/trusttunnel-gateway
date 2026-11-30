@@ -58,6 +58,7 @@ def hy2_test(d, stack, sb, pem, key, endpoint):
     binpath=d/"sing-box"
     shutil.copy2(sb,binpath)
     binpath.chmod(0o755)
+    run("setcap","cap_net_admin,cap_net_bind_service+ep",str(binpath))
     hy=d/"hy"
     script = """
 source "$1/extras/tt-hy2.sh"
@@ -81,7 +82,10 @@ show_client ci >"$2/uri"
     settings=json.loads((hy/"settings.json").read_text())
     base=json.loads((d/"config.json").read_text())
     generated=json.loads((hy/"config.json").read_text())
-    assert generated["dns"]==base["dns"] and generated["outbounds"]==base["outbounds"]
+    assert generated["dns"]==base["dns"]
+    expected=json.loads(json.dumps(base["outbounds"]))
+    next(o for o in expected if o["tag"]=="proxy")["routing_mark"]=0x54544832
+    assert generated["outbounds"]==expected
     assert generated["route"]["rule_set"]==base["route"]["rule_set"]
     assert generated["inbounds"][0]["obfs"]["type"]=="salamander"
     uri=urlsplit((d/"uri").read_text().strip())
@@ -123,7 +127,13 @@ show_client ci >"$2/uri"
         print("HY2 rejected invalid",bad,flush=True)
     # Verify a real generic UDP payload across both tunnels. This also detects SOCKS relay restrictions.
     send="import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.settimeout(8); s.sendto(b'udp-ci',('127.0.0.1',1054)); assert s.recv(64)==b'udp-ci'"
-    run(*ns(CLIENT_NS,sys.executable,"-c",send))
+    try:
+        run(*ns(CLIENT_NS,sys.executable,"-c",send))
+    except subprocess.CalledProcessError:
+        run("nft","list","table","inet","tt_hy2_guard")
+        run("nft","list","table","inet","tt_guard")
+        run("ss","-lunp")
+        raise
     print("HY2 generic UDP echo through TrustTunnel: OK",flush=True)
     stop(endpoint)
     assert client_curl("http://"+ORIGIN+":18081/",timeout=5).returncode!=0,"fallback leak"

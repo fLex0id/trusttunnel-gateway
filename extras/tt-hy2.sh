@@ -60,6 +60,9 @@ out = {o["tag"]: o for o in c["outbounds"]}
 assert set(out) == {"proxy", "direct"} and len(c["outbounds"]) == 2
 assert out["proxy"]["type"] == "socks" and out["proxy"]["server"] == "127.0.0.1" and out["proxy"]["server_port"] == 1080
 assert out["direct"]["type"] == "direct"
+# Only SOCKS-originated sockets get this mark; UDP ASSOCIATE uses an ephemeral loopback port.
+assert "routing_mark" not in out["direct"] and "routing_mark" not in out["proxy"]
+out["proxy"]["routing_mark"] = 0x54544832
 remote = [d for d in c["dns"]["servers"] if d["tag"] == "dns-remote"]
 assert len(remote) == 1 and remote[0]["type"] == "https" and remote[0]["detour"] == "proxy"
 assert {i["tag"] for i in c["inbounds"]} == {"test-in", "tproxy-in"}
@@ -132,8 +135,9 @@ table inet tt_hy2_guard {
     type filter hook output priority filter; policy accept;
     meta skuid != $uid return
     ct state established,related accept
-    ip daddr 127.0.0.1 tcp dport 1080 accept
-    ip daddr 127.0.0.1 udp dport 1080 accept
+    meta mark 0x54544832 ip daddr 127.0.0.1 tcp dport 1080 accept
+    meta mark 0x54544832 ip daddr 127.0.0.1 meta l4proto udp accept
+    meta mark 0x54544832 counter reject
     $dns
     meta nfproto ipv6 counter reject
     fib daddr type local counter reject
@@ -186,8 +190,8 @@ User=$RUN_USER
 Group=$RUN_GROUP
 StateDirectory=tt-hy2
 WorkingDirectory=$STATE
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE
-AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
 ExecStartPre=+$BIN prepare
 ExecStart=$SB -D $STATE -c $DIR/config.json run
 Restart=on-failure
