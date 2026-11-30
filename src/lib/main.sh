@@ -224,18 +224,18 @@ EOF
 
 main() {
   [[ $EUID -eq 0 ]] || { echo "Нужны права root: sudo tt" >&2; exit 1; }
-  install -d -m 755 "$(dirname "$LOG")"; touch "$LOG"; chmod 600 "$LOG"
-  install -d -m 755 "$STATE"
-  py_install || die "Не удалось установить Python-модуль"
-  conf_load
-  os_detect
   local cmd=${1:-}
   [[ $# -gt 0 ]] && shift
-  case $cmd in   # служебные команды без блокировки (их вызывают systemd и wg-quick)
-    rules) gw_rules "${1:-}"; return ;;
-    watchdog) [[ $(role) == gateway ]] && watchdog; return 0 ;;
+  conf_load
+  case $cmd in   # read-only service hooks: Python installed by the management command
+    rules) [[ $(role) == gateway ]] && gw_rules "${1:-}"; return ;;
     guard) [[ $(role) == gateway ]] && gw_guard; return ;;
   esac
+  if [[ $cmd == watchdog ]]; then
+    exec 9>/run/tt.lock
+    if flock -n 9 && conf_load && [[ $(role) == gateway ]]; then watchdog; fi
+    return 0
+  fi
   if [[ ( $cmd == apply || ( $cmd == update && ${TT_INHERITED_LOCK:-0} == 1 ) ) && /proc/self/fd/9 -ef /run/tt.lock ]]; then
     flock -n 9 || die "Не удалось унаследовать блокировку tt"
     unset TT_INHERITED_LOCK
@@ -245,6 +245,11 @@ main() {
       [[ $cmd == ru && ${1:-} == update ]] && { flock 9; } || die "tt уже запущен в другом окне — дождитесь его завершения"
     fi
   fi
+  install -d -m 755 "$(dirname "$LOG")" && touch "$LOG" && chmod 600 "$LOG" || die "Журнал недоступен"
+  install -d -m 755 "$STATE" || die "Каталог состояния недоступен"
+  py_install || die "Не удалось установить Python-модуль"
+  conf_load
+  os_detect
   case $cmd in
     "") if [[ -n $(role) ]]; then role_menu; else cmd_install; fi ;;
     menu) role_menu ;;

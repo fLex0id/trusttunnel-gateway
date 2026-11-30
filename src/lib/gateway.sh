@@ -102,7 +102,7 @@ EOF
   cat >"$d/sing-box.service" <<EOF
 [Unit]
 Description=sing-box (шлюз TrustTunnel)
-After=network-online.target trusttunnel-client.service
+After=network-online.target trusttunnel-client.service firewalld.service
 Wants=network-online.target trusttunnel-client.service
 
 [Service]
@@ -112,6 +112,7 @@ StateDirectory=sing-box
 WorkingDirectory=/var/lib/sing-box
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+ExecStartPre=+$BIN rules up
 ExecStartPre=$SB_BIN check -c /etc/sing-box/config.json
 ExecStart=$SB_BIN -D /var/lib/sing-box -c /etc/sing-box/config.json run
 Restart=on-failure
@@ -130,8 +131,9 @@ EOF
   printf '[Unit]\nDescription=TrustTunnel: обновление списков РФ\nAfter=sing-box.service\n[Service]\nType=oneshot\nNice=10\nExecStart=%s ru update\n' "$BIN" >"$d/tt-ru.service"
   printf '[Unit]\nDescription=TrustTunnel: еженедельное обновление списков РФ\n[Timer]\nOnCalendar=weekly\nRandomizedDelaySec=12h\nPersistent=true\n[Install]\nWantedBy=timers.target\n' >"$d/tt-ru.timer"
   {
-    echo "net.ipv4.ip_forward = 1"
+    echo "net.ipv4.ip_forward = 0"
     echo "net.ipv6.conf.all.forwarding = 0"
+    echo "net.ipv6.conf.default.forwarding = 0"
     echo "net.core.rmem_max = 7500000"
     echo "net.core.wmem_max = 7500000"
     if grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null || modprobe tcp_bbr 2>/dev/null; then
@@ -141,7 +143,7 @@ EOF
 }
 gw_stage() { # каталог → манифест (порядок важен: клиент → sing-box → WireGuard)
   local s=$1
-  py render client "$s" && py render singbox "$s" && py render wg "$s" || return 1
+  py render client "$s" && TT_SB_VERSION="$(sb_version)" py render singbox "$s" && py render wg "$s" || return 1
   "$SB_BIN" check -c "$s/config.json" >>"$LOG" 2>&1 || { err "sing-box отверг новую конфигурацию (журнал: $LOG)"; return 1; }
   gw_units "$s"
   cat <<EOF
@@ -168,7 +170,7 @@ wg_sync() { # пиры и ключи — без разрыва; смена ад�
     systemctl restart "wg-quick@$WG_IF" >>"$LOG" 2>&1
   fi
 }
-gw_exit_ip() { curl -fsS -m 15 -x "socks5h://127.0.0.1:$TEST_PORT" https://api.ipify.org 2>/dev/null; }
+gw_exit_ip() { curl -q -fsS --noproxy '' -m 15 -x "socks5h://127.0.0.1:$TEST_PORT" https://api.ipify.org 2>/dev/null; }
 gw_health() {
   local i ip=''
   unit_up trusttunnel-client 10 || { err "Клиент TrustTunnel не запустился"; journalctl -u trusttunnel-client -n 15 --no-pager >>"$LOG" 2>&1; return 1; }
@@ -177,18 +179,22 @@ gw_health() {
   [[ -n $ip ]] || { err "Через туннель нет выхода в интернет (адрес, логин, пароль сервера?)"; journalctl -u trusttunnel-client -n 15 --no-pager >>"$LOG" 2>&1; return 1; }
   GW_EXIT_IP=$ip
   ip link show "$WG_IF" >/dev/null 2>&1 || { err "WireGuard не поднялся"; return 1; }
+  [[ $(sysctl -n net.ipv4.ip_forward) == 0 ]] || { err "IPv4 forwarding должен быть выключен"; return 1; }
   nft list table ip tt_tproxy >/dev/null 2>&1 && nft list table ip6 tt_block6 >/dev/null 2>&1 && nft list table inet tt_guard >/dev/null 2>&1 ||
     { err "Не найдены защитные таблицы nftables"; return 1; }
+}
+gw_reconcile() {
+  sysctl -q -p /etc/sysctl.d/99-tt.conf >>"$LOG" 2>&1 && gw_rules up && gw_guard && gw_health
 }
 gw_apply() {
   local s m rc=0
   [[ $(cf RU_DIRECT 0) == 1 ]] || true
-  s=$(mktemp -d)
+  s=$(mktemp -d) || return 1
   m=$(gw_stage "$s") || { rm -rf "${s:?}"; return 1; }
-  apply_manifest "$s" "$m" gw_health || rc=1
+  apply_manifest "$s" "$m" gw_reconcile || rc=1
   rm -rf "${s:?}"
   (( rc == 0 )) || return "$rc"
-  if [[ $(cf RU_DIRECT 0) == 1 ]]; then systemctl enable --now tt-ru.timer >>"$LOG" 2>&1; else systemctl disable --now tt-ru.timer >>"$LOG" 2>&1; fi
+  if [[ $(cf RU_DIRECT 0) == 1 ]]; then systemctl enable --now tt-ru.timer >>"$LOG" 2>&1 || warn "Не удалось запустить таймер списков"; else systemctl disable --now tt-ru.timer >>"$LOG" 2>&1 || warn "Не удалось остановить таймер списков"; fi
   return "$rc"
 }
 gw_set() { settings_transaction gw_apply "$@"; }
@@ -196,7 +202,7 @@ gw_set() { settings_transaction gw_apply "$@"; }
 # ── правила перехвата (PostUp/PostDown интерфейса wg0) ───────────────────────
 wg_config_base() {
   local base
-  base=$(sed -n 's/^Address = \([0-9.]*\)\.1\/24$/\1/p' "/etc/wireguard/$WG_IF.conf") || return 1
+  base=$(sed -n 's/^Address = \([0-9.]*\)\.1\/24$/\1/p' "${WG_CONF_PATH:-/etc/wireguard/$WG_IF.conf}") || return 1
   v_base "$base" || return 1
   printf '%s\n' "$base"
 }
@@ -208,15 +214,14 @@ gw_rules() {
       if ip link show "$WG_IF" >/dev/null 2>&1; then warn "WireGuard ещё активен — защитные правила оставлены"; return 1; fi
       while ip rule del fwmark "$TPROXY_MARK" lookup "$TPROXY_TABLE" priority 100 2>/dev/null; do :; done
       ip route flush table "$TPROXY_TABLE" 2>/dev/null || true
-      nft delete table ip tt_tproxy 2>/dev/null || true
-      nft delete table ip6 tt_block6 2>/dev/null || true
+      # Keep input protection while sing-box is still listening, even with WG down.
       return 0 ;;
     up) ;;
     *) return 1 ;;
   esac
   # Read the deployed files, not the pending tt.conf (including during rollback).
   base=$(wg_config_base) || return 1
-  port=$(python3 -c 'import json; c=json.load(open("/etc/sing-box/config.json")); print(next(i["listen_port"] for i in c["inbounds"] if i.get("tag")=="tproxy-in"))') || return 1
+  port=$(python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); print(next(i["listen_port"] for i in c["inbounds"] if i.get("tag")=="tproxy-in"))' "${SB_CONF_PATH:-/etc/sing-box/config.json}") || return 1
   v_port "$port" || return 1
   # Both tables are replaced in a single nft transaction, preserving the old ones on error.
   nft -f - <<NFT || return 1
@@ -228,6 +233,8 @@ table ip tt_tproxy {
   chain prerouting {
     type filter hook prerouting priority mangle; policy accept;
     iifname != "$WG_IF" return
+    tcp dport 53 meta mark set $TPROXY_MARK tproxy to :$port accept
+    udp dport 53 meta mark set $TPROXY_MARK tproxy to :$port accept
     ip daddr $base.0/24 return
     fib daddr type local return
     fib daddr type broadcast return
@@ -237,6 +244,8 @@ table ip tt_tproxy {
   }
   chain input {
     type filter hook input priority filter; policy accept;
+    iifname != "$WG_IF" tcp dport $port drop
+    iifname != "$WG_IF" udp dport $port drop
     iifname != "$WG_IF" return
     meta mark $TPROXY_MARK accept
     ip protocol icmp accept
@@ -265,27 +274,40 @@ NFT
 # (пользователь ttclient) разрешены только адреса сервера; остальное отклоняется сразу.
 # Ставится перед каждым запуском клиента (ExecStartPre), поэтому переживает перезагрузку и смену сервера.
 gw_guard() {
-  local ips='' dns='' a
-  if [[ -s $ETC/endpoint.ip && $(cf PIN_MODE pin) == pin ]]; then
-    ips=$(sed 's/:[0-9]*$//' "$ETC/endpoint.ip" | grep -E "$RE_IPV4" | paste -sd, -)
+  local data kind addr port endpoints='' dns='' a=''
+  data=$(py guard-targets "$TTC_DIR/trusttunnel_client.toml") || return 1
+  while read -r kind addr port; do
+    [[ -n $kind ]] || continue
+    case $kind in
+      endpoint) endpoints+="${endpoints:+, }$addr . $port" ;;
+      dns) dns+="${dns:+, }$addr" ;;
+      *) return 1 ;;
+    esac
+  done <<<"$data"
+  if [[ -n $endpoints ]]; then
+    a+="meta skuid ttclient ip daddr . tcp dport { $endpoints } accept"$'\n'
+    a+="meta skuid ttclient ip daddr . udp dport { $endpoints } accept"$'\n'
   else
-    ips=$(getent ahostsv4 "$(ep_host)" 2>/dev/null | awk '{print $1}' | sort -u | paste -sd, -)
-    dns=$(awk '$1=="nameserver" && $2 ~ /^[0-9.]+$/ {print $2}' /etc/resolv.conf | paste -sd, -)
+    warn "tt guard: нет разрешённых адресов сервера"
   fi
-  [[ -n $ips ]] || { echo "tt guard: адрес сервера неизвестен — клиенту закрыт весь выход" >&2; ips=127.0.0.1; }
-  a="meta skuid ttclient ip daddr { $ips } accept"
-  [[ -n $dns ]] && a+=$'
-'"    meta skuid ttclient ip daddr { $dns } udp dport 53 accept"$'
-'"    meta skuid ttclient ip daddr { $dns } tcp dport 53 accept"
+  if [[ -n $dns ]]; then
+    a+="meta skuid ttclient ip daddr { $dns } udp dport 53 accept"$'\n'
+    a+="meta skuid ttclient ip daddr { $dns } tcp dport 53 accept"$'\n'
+  fi
   nft -f - <<NFT
 table inet tt_guard
 delete table inet tt_guard
 table inet tt_guard {
   chain output {
     type filter hook output priority filter; policy accept;
-    meta skuid ttclient oif "lo" accept
+    meta skuid ttclient oifname "lo" ct state established,related accept
     $a
     meta skuid ttclient counter reject
+  }
+  chain input {
+    type filter hook input priority filter; policy accept;
+    iifname != "lo" tcp dport $SOCKS_PORT drop
+    iifname != "lo" udp dport $SOCKS_PORT drop
   }
 }
 NFT
@@ -357,7 +379,7 @@ ru_count() { # kind, SRS file → number of validated entries
 ru_fetch() { # url file kind — verify complete SRS, not just its header
   local i count
   for i in 1 2 3 4 5; do
-    if curl -fsSL --connect-timeout 20 -m 180 --max-filesize 67108864 -x "socks5h://127.0.0.1:$TEST_PORT" -o "$2" "$1" 2>>"$LOG" &&
+    if curl -q -fsSL --proto '=https' --proto-redir '=https' --noproxy '' --connect-timeout 20 -m 180 --max-filesize 67108864 -x "socks5h://127.0.0.1:$TEST_PORT" -o "$2" "$1" 2>>"$LOG" &&
        count=$(ru_count "$3" "$2"); then
       printf '%s\n' "$count"; return 0
     fi
@@ -366,48 +388,85 @@ ru_fetch() { # url file kind — verify complete SRS, not just its header
   done
   return 1
 }
-ru_download() {
-  local kind tag url dst new old stage sets manifest='' fail=0
+ru_active_dir() {
+  local gen
+  gen=$(cf RU_GENERATION)
+  if [[ -z $gen ]]; then printf '%s\n' "$RULES_DIR"
+  elif [[ $gen =~ ^gen-[0-9]{14}-[a-zA-Z0-9]{6}$ ]]; then printf '%s\n' "$RULES_DIR/$gen"
+  else return 1; fi
+}
+ru_gc() { # keep recent generations and every generation referenced by rollback/config
+  local dir rc active
+  active=$(ru_active_dir) || return 1
+  while IFS= read -r dir; do
+    [[ -n $dir && $dir != "$active" ]] || continue
+    grep -RFq -- "$dir/" "$BK_DIR" /etc/sing-box/config.json 2>/dev/null; rc=$?
+    if (( rc == 1 )); then rm -rf -- "$dir"; fi
+  done < <(find "$RULES_DIR" -mindepth 1 -maxdepth 1 -type d -name 'gen-*' | sort -r | tail -n +13)
+  return 0
+}
+ru_download() { # effective policy overrides (pairs), one immutable generation
+  local kind tag url dst new old stage sets gen active validation fail=0 batch_changed=0
   RU_CHANGED=0
   install -d -m 755 "$RULES_DIR" || return 1
-  sets=$(py sets) || return 1
+  py sets-init || return 1
+  sets=$(py sets "$@") || return 1
   [[ -n $sets ]] || return 1
-  stage=$(mktemp -d "$RULES_DIR/.batch.XXXXXX") || return 1
+  active=$(ru_active_dir) || return 1
+  stage=$(mktemp -d "$RULES_DIR/gen-$(date +%Y%m%d%H%M%S)-XXXXXX") || return 1
+  gen=${stage##*/}
+  printf '%s\n' "$sets" >"$stage/sources.conf" || { rm -rf "${stage:?}"; return 1; }
+  files_equal "$stage/sources.conf" "$active/sources.conf" || batch_changed=1
   while read -r kind tag url; do
-    [[ $tag =~ ^[a-z0-9-]+$ && -n $url ]] || { fail=1; break; }
-    dst=$RULES_DIR/$tag.srs
+    [[ $tag =~ ^[a-z0-9][a-z0-9-]{0,80}$ && $url == https://* ]] || { fail=1; break; }
+    dst=$active/$tag.srs
     if ! new=$(ru_fetch "$url" "$stage/$tag.srs" "$kind"); then
       warn "Не удалось скачать или проверить $tag (подробности: $LOG)"; fail=1; continue
     fi
-    if files_equal "$stage/$tag.srs" "$dst"; then continue; fi
-    if [[ -f $dst ]] && old=$(ru_count "$kind" "$dst"); then
-      if (( new * 2 < old )); then
-        warn "Список $tag уменьшился больше чем вдвое ($old → $new записей)"; fail=1; continue
+    if ! files_equal "$stage/$tag.srs" "$dst"; then
+      batch_changed=1
+      if [[ -f $dst ]] && old=$(ru_count "$kind" "$dst"); then
+        if (( new * 2 < old )); then
+          warn "Список $tag уменьшился больше чем вдвое ($old → $new записей)"; fail=1; continue
+        fi
       fi
     fi
-    manifest+="$tag.srs|$dst|644|root:root|none"$'\n'
     note "  ↓ $tag ($new записей, проверен)"
   done <<<"$sets"
   if (( fail )); then
-    rm -rf "${stage:?}"; warn "Пакет списков отклонён, рабочие файлы не изменены"; return 1
+    rm -rf "${stage:?}"; warn "Пакет отклонён, рабочее поколение не изменено"; return 1
   fi
-  if [[ -n $manifest ]]; then
-    apply_manifest "$stage" "$manifest" true || { rm -rf "${stage:?}"; return 1; }
-    RU_CHANGED=$APPLY_CHANGED
+  chmod 755 "$stage" && chmod 644 "$stage"/*.srs "$stage/sources.conf" || { rm -rf "${stage:?}"; return 1; }
+  validation=$(mktemp -d) || { rm -rf "${stage:?}"; return 1; }
+  if ! TT_SB_VERSION="$(sb_version)" py render singbox "$validation" RU_GENERATION "$gen" RU_DIRECT 1 "$@" ||
+     ! "$SB_BIN" check -c "$validation/config.json" >>"$LOG" 2>&1; then
+    rm -rf "${stage:?}" "${validation:?}"; warn "Новый набор не прошёл sing-box check"; return 1
   fi
-  rm -rf "${stage:?}"
-  return 0
+  rm -rf "${validation:?}"
+  if (( ! batch_changed )); then
+    rm -rf "${stage:?}"
+    if (( $# )); then gw_set "$@"; else gw_apply; fi
+    return $?
+  fi
+  command -v restorecon >/dev/null 2>&1 && restorecon -R "$stage" 2>/dev/null || true
+  # Only the config points to the new generation; the running instance sees no mixed batch.
+  if gw_set RU_GENERATION "$gen" "$@"; then
+    RU_CHANGED=1
+    ru_gc
+    return 0
+  fi
+  warn "Поколение не активировано; сохранено для диагностики: $stage"
+  return 1
 }
 ru_update() {
   [[ $(cf RU_DIRECT 0) == 1 ]] || { note "Режим «российские сайты напрямую» выключен — обновлять нечего"; return 0; }
   ru_download || { warn "Обновление списков не выполнено"; return 1; }
-  if (( RU_CHANGED )); then ok "Списки обновлены (sing-box подхватывает их сам)"; else ok "Списки актуальны"; fi
+  if (( RU_CHANGED )); then ok "Новое поколение списков проверено и применено"; else ok "Списки актуальны"; fi
 }
 ru_enable() {
   systemctl is-active --quiet sing-box || die "sing-box не запущен: списки скачиваются через туннель"
   note "Загружаю списки через туннель…"
-  ru_download || die "Не все списки скачались — режим не включён"
-  gw_set RU_DIRECT 1 || die "Режим не включён — прежние настройки возвращены"
+  ru_download RU_DIRECT 1 || die "Режим не включён — прежняя конфигурация сохранена"
   ok "Российские сайты идут напрямую · DNS: $(ru_dns_name "$(cf RU_DNS yandex)" "$(cf RU_DNS_CUSTOM)") · списки обновляются раз в неделю"
 }
 ru_disable() { gw_set RU_DIRECT 0 && ok "Режим выключен: весь трафик идёт через TrustTunnel (списки и исключения сохранены)"; }
@@ -447,13 +506,18 @@ ru_exc_list() {
   printf '  %sВсегда напрямую%s\n' "$c_dim" "$c_0"; if [[ -s $EXC_D ]]; then sed 's/^/    /' "$EXC_D"; else note "    —"; fi
   printf '  %sВсегда через туннель%s\n' "$c_dim" "$c_0"; if [[ -s $EXC_P ]]; then sed 's/^/    /' "$EXC_P"; else note "    —"; fi
 }
-ru_toggle() { # КЛЮЧ
-  local k=$1 v
-  v=$([[ $(cf "$k" 1) == 1 ]] && echo 0 || echo 1)
-  [[ $k == RU_GUARD && $v == 0 ]] && warn "Без защиты заблокированные в РФ сайты на российских адресах пойдут напрямую и могут не открыться"
-  conf_set "$k" "$v"
-  if [[ $(cf RU_DIRECT 0) == 1 && $v == 1 ]]; then ru_download || { conf_set "$k" 0; die "Нужный список не скачался"; }; fi
-  if [[ $(cf RU_DIRECT 0) == 1 ]]; then gw_apply >>"$LOG" 2>&1 || { conf_set "$k" "$((1 - v))"; gw_apply >>"$LOG" 2>&1; die "Не удалось применить"; }; fi
+ru_toggle() {
+  local k=$1 v default=1
+  [[ $k == RU_GEOIP ]] && default=0
+  v=$([[ $(cf "$k" "$default") == 1 ]] && echo 0 || echo 1)
+  [[ $k == RU_GUARD && $v == 0 ]] && warn "Защитный набор выключается по явному запросу"
+  if [[ $(cf RU_DIRECT 0) != 1 ]]; then
+    conf_set "$k" "$v" || return 1
+  elif [[ $v == 1 && $k != RU_SUFFIX ]]; then
+    ru_download "$k" "$v" || die "Нужный список не скачался или не применился"
+  else
+    gw_set "$k" "$v" || die "Не удалось применить"
+  fi
   ok "Готово"
 }
 ru_status() {
@@ -461,9 +525,14 @@ ru_status() {
   if [[ $(cf RU_DIRECT 0) == 1 ]]; then kv "Режим" "${c_ok}●${c_0} включён"; else kv "Режим" "${c_dim}○${c_0} выключен — всё идёт через туннель"; fi
   kv "DNS российских сайтов" "$(ru_dns_name "$(cf RU_DNS yandex)" "$(cf RU_DNS_CUSTOM)") · напрямую"
   kv "Домены .ru .su .рф" "$(onoff "$(cf RU_SUFFIX 1)")"
-  kv "IP-адреса России" "$(onoff "$(cf RU_GEOIP 1)")"
+  kv "IP-адреса России" "$(onoff "$(cf RU_GEOIP 0)")"
   kv "Защита заблокированных" "$(onoff "$(cf RU_GUARD 1)")"
-  compgen -G "$RULES_DIR/*.srs" >/dev/null && kv "Списки" "$(find "$RULES_DIR" -maxdepth 1 -name '*.srs' | wc -l) шт., обновлены $(date -r "$(ls -t "$RULES_DIR"/*.srs | head -1)" '+%d.%m %H:%M') · раз в неделю"
+  local directory
+  directory=$(ru_active_dir) || return 1
+  if compgen -G "$directory/*.srs" >/dev/null; then
+    kv "Поколение" "${directory##*/}"
+    kv "Списки" "$(find "$directory" -maxdepth 1 -name '*.srs' | wc -l) шт., обновлены $(date -r "$directory" '+%d.%m %H:%M') · раз в неделю"
+  fi
   return 0
 }
 
@@ -471,7 +540,7 @@ ru_status() {
 tunnel_alive() { # по IP, без DNS: любой HTTP-ответ — туннель работает
   local u c
   for u in https://1.1.1.1/cdn-cgi/trace https://9.9.9.9/; do
-    c=$(curl -s -o /dev/null -w '%{http_code}' -m 12 -x "socks5h://127.0.0.1:$SOCKS_PORT" "$u" 2>/dev/null)
+    c=$(curl -q -s --noproxy '' -o /dev/null -w '%{http_code}' -m 12 -x "socks5h://127.0.0.1:$SOCKS_PORT" "$u" 2>/dev/null)
     [[ -n $c && $c != 000 ]] && return 0
   done
   return 1
@@ -570,15 +639,30 @@ gw_udp() { # auto|tunnel|block
   gw_set UDP_MODE "$m" || die "Не удалось применить"
   ok "Режим UDP: $m — $([[ $m == tunnel ]] && echo 'UDP идёт через туннель' || echo 'UDP наружу не выпускается, браузеры переходят на TCP')"
 }
-sb_install() { # версия → /usr/local/bin/sing-box
-  local v=${1#v} a tmp
+sb_install() {
+  local v=${1#v} a tmp name digest actual
+  [[ $v =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
   case $(uname -m) in x86_64) a=amd64 ;; aarch64) a=arm64 ;; *) echo "процессор не поддерживается"; return 1 ;; esac
-  tmp=$(mktemp -d)
-  fetch "https://github.com/SagerNet/sing-box/releases/download/v$v/sing-box-$v-linux-$a.tar.gz" "$tmp/sb.tgz" \
-    && tar -xzf "$tmp/sb.tgz" -C "$tmp" && install -m 0755 "$tmp"/sing-box-*/sing-box "$SB_BIN.new" && mv -f "$SB_BIN.new" "$SB_BIN" \
-    || { rm -rf "${tmp:?}"; return 1; }
+  name=sing-box-$v-linux-$a.tar.gz
+  case $v:$a in
+    1.14.6:amd64) digest=273e16c1c7881bee94d71e2e38f5bbb5e14971995fd8dd4e145394bf6d23311b ;;
+    1.14.6:arm64) digest=7c38264607307de3d2d715f231833b329d84720da4cfd820400ff7ec7ca0d5ea ;;
+    *) digest=$(curl -q -fsS --proto '=https' --max-time 30 "https://api.github.com/repos/SagerNet/sing-box/releases/tags/v$v" |
+      python3 -c 'import json,sys; print(next(a.get("digest","") for a in json.load(sys.stdin)["assets"] if a["name"]==sys.argv[1]))' "$name") || return 1
+      digest=${digest#sha256:} ;;
+  esac
+  [[ $digest =~ ^[a-f0-9]{64}$ ]] || { warn "Нет проверяемой SHA256 для sing-box $v"; return 1; }
+  tmp=$(mktemp -d) || return 1
+  if ! fetch "https://github.com/SagerNet/sing-box/releases/download/v$v/$name" "$tmp/sb.tgz" ||
+     ! actual=$(sha256sum "$tmp/sb.tgz") || [[ ${actual%% *} != "$digest" ]] ||
+     ! tar -xzf "$tmp/sb.tgz" -C "$tmp" ||
+     ! install -m 0755 "$tmp"/sing-box-*/sing-box "$SB_BIN.new" ||
+     ! "$SB_BIN.new" version >/dev/null ||
+     ! mv -f "$SB_BIN.new" "$SB_BIN"; then
+    rm -f "$SB_BIN.new"; rm -rf "${tmp:?}"; return 1
+  fi
   rm -rf "${tmp:?}"
-  command -v restorecon >/dev/null 2>&1 && restorecon -F "$SB_BIN"
+  command -v restorecon >/dev/null 2>&1 && restorecon -F "$SB_BIN" || true
   return 0
 }
 sb_version() { "$SB_BIN" version 2>/dev/null | awk 'NR==1{print "v"$3}'; }
@@ -609,10 +693,10 @@ gw_update_singbox() {
   bk=$(mktemp) || return 1
   cp -a "$SB_BIN" "$bk" || { rm -f "$bk"; warn "Не удалось сохранить sing-box"; return 1; }
   run "Загрузка sing-box $want" sb_install "$want" || { rm -f "$bk"; warn "Не удалось — оставлен $cur"; return 1; }
-  if "$SB_BIN" check -c /etc/sing-box/config.json >>"$LOG" 2>&1 && systemctl restart sing-box && gw_health; then
+  if gw_apply && systemctl restart sing-box && gw_health; then
     rm -f "$bk"; ok "sing-box обновлён: $cur → $want"; return 0
   fi
-  if install -m 0755 "$bk" "$SB_BIN.new" && mv -f "$SB_BIN.new" "$SB_BIN" && systemctl restart sing-box >>"$LOG" 2>&1 && gw_health; then
+  if install -m 0755 "$bk" "$SB_BIN.new" && mv -f "$SB_BIN.new" "$SB_BIN" && gw_apply && systemctl restart sing-box >>"$LOG" 2>&1 && gw_health; then
     rm -f "$bk"; warn "sing-box $want не заработал — возвращён $cur"
   else warn "Откат sing-box не подтверждён; копия: $bk"; fi
   return 1
@@ -637,7 +721,7 @@ gw_checks() {
   if [[ $(cf UDP_MODE tunnel) == block ]]; then note "  UDP наружу не выпускается (режим block): браузеры идут по TCP"
   elif py udp-test >/dev/null 2>&1; then ok "UDP проходит через туннель"
   else warn "UDP через туннель не подтверждён (tt → Режим UDP → Проверить)"; fi
-  if [[ $(cf RU_DIRECT 0) == 1 ]]; then ok "Российские сайты идут напрямую"; fi
+  if [[ $(cf RU_DIRECT 0) == 1 ]]; then note "RU-direct включён (фактические маршруты проверяются с клиента)"; fi
   if systemctl is-active --quiet tt-watchdog.timer; then ok "Сторож туннеля включён$([[ -f $ETC/telegram.conf ]] && echo ' · уведомления в Telegram')"; fi
 }
 gw_status() {
@@ -661,7 +745,7 @@ gw_uninstall() {
   yesno "Удалить шлюз с этого VPS?" n || return 0
   b=/root/tt-backup-$(date +%Y%m%d-%H%M%S); install -d -m 700 "$b"; cp -a "$ETC" "$b/etc-tt" 2>/dev/null
   systemctl disable --now tt-watchdog.timer tt-ru.timer sing-box trusttunnel-client "wg-quick@$WG_IF" >>"$LOG" 2>&1 || true
-  gw_rules down; nft delete table inet tt_guard 2>/dev/null
+  gw_rules down; nft delete table ip tt_tproxy 2>/dev/null; nft delete table ip6 tt_block6 2>/dev/null; nft delete table inet tt_guard 2>/dev/null
   rm -f /etc/systemd/system/{trusttunnel-client,sing-box,tt-watchdog,tt-ru}.service /etc/systemd/system/{tt-watchdog,tt-ru}.timer \
         "/etc/systemd/system/wg-quick@$WG_IF.service.d/10-tt.conf" /etc/sysctl.d/99-tt.conf "/etc/wireguard/$WG_IF.conf" "$SB_BIN"
   systemctl daemon-reload
@@ -709,7 +793,7 @@ gw_questions() {
   tg_setup
 
   WG_BASE=${WG_BASE:-10.11.42}; CLIENT_DNS=${CLIENT_DNS:-1.1.1.1, 1.0.0.1}; TPROXY_PORT=${TPROXY_PORT:-14205}
-  RU_SUFFIX=${RU_SUFFIX:-1}; RU_GEOIP=${RU_GEOIP:-1}; RU_DNS=${RU_DNS:-yandex}
+  RU_SUFFIX=${RU_SUFFIX:-1}; RU_GEOIP=${RU_GEOIP:-$(cf RU_GEOIP 0)}; RU_DNS=${RU_DNS:-yandex}
   PIN_MODE=${PIN_MODE:-pin}; is_ipaddr "$(ep_host)" && PIN_MODE=name
   echo
   if yesno "Дополнительные параметры (подсеть, порты, правила для РФ)?" n; then
@@ -727,7 +811,7 @@ gw_questions() {
     if [[ $RU_ENABLE == 1 ]]; then
       section "Правила для российских сайтов"
       if yesno "Считать российскими все домены .ru, .su и .рф?" y; then RU_SUFFIX=1; else RU_SUFFIX=0; fi
-      if yesno "Пускать напрямую и всё, что идёт на российские IP-адреса?" y; then RU_GEOIP=1; else RU_GEOIP=0; fi
+      if yesno "Пускать напрямую российские IP, только если домен неизвестен?" n; then RU_GEOIP=1; else RU_GEOIP=0; fi
     fi
   fi
   if ip -4 route show 2>/dev/null | grep -v " dev $WG_IF " | grep -q "^${WG_BASE//./\\.}\."; then

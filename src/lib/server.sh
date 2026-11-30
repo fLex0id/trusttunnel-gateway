@@ -146,7 +146,8 @@ EOF
 srv_health() {
   local c d=${CFG[DECOY_DOMAIN]:-$(srv_domain)}
   unit_up trusttunnel 10 || { err "TrustTunnel не запустился"; journalctl -u trusttunnel -n 15 --no-pager >>"$LOG" 2>&1; return 1; }
-  ss -Hlnt "sport = :$(srv_port)" | grep -q . || { err "TrustTunnel не слушает порт $(srv_port)"; return 1; }
+  ss -Hlnt "sport = :$(srv_port)" | grep -q . || { err "TrustTunnel не слушает TCP $(srv_port)"; return 1; }
+  ss -Hlnu "sport = :$(srv_port)" | grep -q . || { err "TrustTunnel не слушает UDP $(srv_port)"; return 1; }
   c=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 8 --resolve "$d:$(srv_port):127.0.0.1" "https://$d:$(srv_port)/" 2>/dev/null || true)
   [[ $c == 200 ]] || { err "Сайт-заглушка не открывается (ответ: ${c:-нет})"; return 1; }
 }

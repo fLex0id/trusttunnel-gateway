@@ -13,9 +13,9 @@ export LOG=/var/log/tt.log
 TT_DIR=/opt/trusttunnel
 TTC_DIR=/opt/trusttunnel_client
 SB_BIN=/usr/local/bin/sing-box
-TT_PINNED=v1.1.0     # проверенные версии: ставятся, только если GitHub API недоступен
-TTC_PINNED=v1.1.11
-SB_PINNED=v1.14.4
+TT_PINNED=v1.3.1     # версии, проверяемые CI; резерв при недоступности GitHub API
+TTC_PINNED=v1.3.0
+SB_PINNED=v1.14.6
 SOCKS_PORT=1080
 TEST_PORT=18080
 DECOY_PORT=8008
@@ -159,7 +159,7 @@ fw_close() {
 }
 
 # ── загрузки с GitHub и проверка подписи ─────────────────────────────────────
-fetch() { curl -fsSL --retry 3 --retry-delay 3 --connect-timeout 15 -m 600 -o "$2" "$1"; }
+fetch() { curl -q -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 3 --connect-timeout 15 -m 600 -o "$2" "$1"; }
 gh_latest() { # репозиторий → последний стабильный тег (бета-версии в «latest» не попадают)
   # Через перенаправление страницы релизов: у API GitHub лимит 60 запросов в час на IP (за общим NAT кончается быстро)
   local v
@@ -324,7 +324,7 @@ apply_actions() {
       nginx)     nginx -t >>"$LOG" 2>&1 || return 1; systemctl enable nginx >>"$LOG" 2>&1 || true
                  systemctl reload-or-restart nginx >>"$LOG" 2>&1 || return 1 ;;
       wg)        wg_sync || return 1 ;;
-      sysctl)    sysctl -q -p /etc/sysctl.d/99-tt.conf >>"$LOG" 2>&1 || true ;;
+      sysctl)    sysctl -q -p /etc/sysctl.d/99-tt.conf >>"$LOG" 2>&1 || return 1 ;;
     esac
   done
 }
@@ -399,8 +399,7 @@ self_update() {
     ok "tt обновлён: $SELF_VERSION → $new"; return 0
   fi
   if install -m 0755 "$tmp/previous" "$BIN.new" && mv -f "$BIN.new" "$BIN"; then
-    py_install && conf_load
-    if role_apply >>"$LOG" 2>&1; then
+    if py_install && conf_load && role_apply >>"$LOG" 2>&1; then
       rm -rf "${tmp:?}"; warn "Обновление не применилось — возвращена версия $SELF_VERSION"
     else
       warn "Старая версия восстановлена, но проверка конфигурации не прошла (копия: $tmp)"
