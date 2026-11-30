@@ -231,13 +231,9 @@ main() {
     rules) [[ $(role) == gateway ]] && gw_rules "${1:-}"; return ;;
     guard) [[ $(role) == gateway ]] && gw_guard; return ;;
   esac
-  install -d -m 755 "$(dirname "$LOG")" && touch "$LOG" && chmod 600 "$LOG" || die "Журнал недоступен"
-  install -d -m 755 "$STATE" || die "Каталог состояния недоступен"
-  py_install || die "Не удалось установить Python-модуль"
-  os_detect
   if [[ $cmd == watchdog ]]; then
     exec 9>/run/tt.lock
-    if flock -n 9 && [[ $(role) == gateway ]]; then watchdog; fi
+    if flock -n 9 && conf_load && [[ $(role) == gateway ]]; then watchdog; fi
     return 0
   fi
   if [[ ( $cmd == apply || ( $cmd == update && ${TT_INHERITED_LOCK:-0} == 1 ) ) && /proc/self/fd/9 -ef /run/tt.lock ]]; then
@@ -249,6 +245,11 @@ main() {
       [[ $cmd == ru && ${1:-} == update ]] && { flock 9; } || die "tt уже запущен в другом окне — дождитесь его завершения"
     fi
   fi
+  install -d -m 755 "$(dirname "$LOG")" && touch "$LOG" && chmod 600 "$LOG" || die "Журнал недоступен"
+  install -d -m 755 "$STATE" || die "Каталог состояния недоступен"
+  py_install || die "Не удалось установить Python-модуль"
+  conf_load
+  os_detect
   case $cmd in
     "") if [[ -n $(role) ]]; then role_menu; else cmd_install; fi ;;
     menu) role_menu ;;

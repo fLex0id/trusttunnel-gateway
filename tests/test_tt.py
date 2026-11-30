@@ -114,6 +114,36 @@ class KeyTest(Base):
         rc, out = self.run_cmd("ep", "import", key)
         self.assertEqual(rc, 0)
 
+    def test_new_endpoint_auth_key_and_tls(self):
+        exported = EXPORT + '\nclient_random_auth_key = "aabbccdd"\n'
+        _, key = self.run_cmd("key-encode", stdin=exported)
+        self.run_cmd("ep", "import", key.strip())
+        ep = self.tt.ep_load()
+        self.assertEqual(ep["client_random_auth_key"], "aabbccdd")
+        self.conf(PIN_MODE="name")
+        out = os.path.join(self.etc, "out")
+        self.run_cmd("render", "client", out)
+        cfg = self.tt.toml_loads(rd(os.path.join(out, "trusttunnel_client.toml")))
+        self.assertEqual(cfg["endpoint"]["client_random_auth_key"], "aabbccdd")
+        self.assertIs(cfg["endpoint"]["skip_verification"], False)
+        self.assertEqual(cfg["exclusions"], [])
+        ep["skip_verification"] = True
+        with self.assertRaises(SystemExit):
+            self.tt.ep_save(ep)
+
+    def test_pin_must_exist(self):
+        _, key = self.run_cmd("key-encode", stdin=EXPORT)
+        self.run_cmd("ep", "import", key.strip())
+        self.conf(PIN_MODE="pin")
+        with self.assertRaises(SystemExit):
+            self.run_cmd("render", "client", os.path.join(self.etc, "out"))
+
+    def test_guard_uses_actual_address_and_port(self):
+        path = os.path.join(self.etc, "client.toml")
+        wr(path, '[endpoint]\nhostname="www.example.com"\naddresses=["192.0.2.1:8443","192.0.2.2:443"]\nusername="u"\npassword="p"\n')
+        _, result = self.run_cmd("guard-targets", path)
+        self.assertEqual(result.splitlines(), ["endpoint 192.0.2.1 8443", "endpoint 192.0.2.2 443"])
+
     def test_broken_key(self):
         with self.assertRaises(SystemExit):
             self.run_cmd("ep", "import", "ttgw:broken!!")
@@ -167,6 +197,16 @@ class RuleValidationTest(Base):
             with self.assertRaises(SystemExit):
                 self.run_cmd("domain-normalize", value)
 
+    def test_sources_reject_duplicates_insecure_and_missing_guard(self):
+        for lines in ("domain a http://example.com/a.srs\n", "domain a https://example.com/a.srs\nguard a https://example.com/b.srs\n"):
+            wr(self.tt.RULE_SOURCES, lines)
+            with self.assertRaises(SystemExit):
+                self.run_cmd("sets")
+        wr(self.tt.RULE_SOURCES, "domain a https://example.com/a.srs\n")
+        with self.assertRaises(SystemExit):
+            self.run_cmd("sets")
+        self.assertIn("domain a", self.run_cmd("sets", "RU_GUARD", "0")[1])
+
     def test_exception_move(self):
         self.run_cmd("domain-change", "direct", "пример.рф")
         self.run_cmd("domain-change", "proxy", "xn--e1afmkfd.xn--p1ai")
@@ -189,8 +229,10 @@ class GatewayTest(Base):
         self.conf(DOH="quad9", RU_DIRECT="0")
         cfg = self.tt.build_singbox(self.tt.load_conf())
         self.assertEqual(cfg["route"]["final"], "proxy")
-        self.assertEqual(cfg["dns"]["servers"][1]["server"], "9.9.9.9")
-        self.assertEqual(cfg["dns"]["servers"][1]["detour"], "proxy")
+        self.assertEqual(cfg["dns"]["servers"][0]["server"], "9.9.9.9")
+        self.assertEqual(cfg["dns"]["servers"][0]["detour"], "proxy")
+        self.assertEqual(cfg["route"]["default_domain_resolver"]["server"], "dns-remote")
+        self.assertFalse(any(s["type"] == "local" for s in cfg["dns"]["servers"]))
         self.assertNotIn("rule_set", cfg["route"])
 
     def test_ru_direct_priority(self):
@@ -232,6 +274,45 @@ class GatewayTest(Base):
         self.conf(UDP_MODE="invalid")
         with self.assertRaises(SystemExit):
             self.tt.build_singbox(self.tt.load_conf())
+
+    def test_geoip_requires_missing_domain_and_defaults_off(self):
+        self.conf(RU_DIRECT="1")
+        cfg = self.tt.build_singbox(self.tt.load_conf())
+        self.assertFalse(any(x["tag"] == "geoip-ru" for x in cfg["route"]["rule_set"]))
+        self.conf(RU_DIRECT="1", RU_GEOIP="1")
+        cfg = self.tt.build_singbox(self.tt.load_conf())
+        geo = next(x for x in cfg["route"]["rules"] if x.get("type") == "logical")
+        self.assertEqual(geo["rules"], [{"rule_set": ["geoip-ru"]}, {"domain_regex": [".+"], "invert": True}])
+
+    def test_encrypted_dns_priority(self):
+        self.conf(RU_DIRECT="1", UDP_MODE="block")
+        rules = self.tt.build_singbox(self.tt.load_conf())["route"]["rules"]
+        first_direct = next(i for i, x in enumerate(rules) if x.get("outbound") == "direct")
+        for selector in ({"port": 853}, {"ip_cidr": self.tt.YANDEX_DNS_IPS, "port": 443},
+                         {"domain_suffix": self.tt.PUBLIC_DOH}):
+            self.assertLess(rules.index(dict(selector, action="reject", network="udp")), first_direct)
+            self.assertLess(rules.index(dict(selector, action="route", network="tcp", outbound="proxy")), first_direct)
+
+    def test_old_dns_cache(self):
+        self.conf(RU_DIRECT="1")
+        with mock.patch.dict(os.environ, {"TT_SB_VERSION": "v1.13.4"}):
+            self.assertIs(self.tt.build_singbox(self.tt.load_conf())["dns"]["independent_cache"], True)
+        with mock.patch.dict(os.environ, {"TT_SB_VERSION": "v1.14.6"}):
+            self.assertNotIn("independent_cache", self.tt.build_singbox(self.tt.load_conf())["dns"])
+
+    def test_generation_isolated_and_source_edits_deferred(self):
+        gen = "gen-20261130123456-abc123"
+        directory = os.path.join(self.rules, gen)
+        os.mkdir(directory)
+        sources = [("domain", "custom", "https://example.com/dom.srs"), ("guard", "guard", "https://example.com/guard.srs")]
+        wr(os.path.join(directory, "sources.conf"), "".join("%s %s %s\n" % x for x in sources))
+        for _, tag, _ in sources:
+            wr(os.path.join(directory, tag + ".srs"), b"SRS\x01", "wb")
+        wr(self.tt.RULE_SOURCES, "domain future https://example.com/future.srs\n")
+        self.conf(RU_DIRECT="1", RU_GENERATION=gen)
+        cfg = self.tt.build_singbox(self.tt.load_conf())
+        self.assertEqual([x["tag"] for x in cfg["route"]["rule_set"]], ["custom", "guard"])
+        self.assertTrue(all(x["path"].startswith(directory + "/") for x in cfg["route"]["rule_set"]))
 
     def test_wg_peers_sorted(self):
         self.conf(WG_BASE="10.9.8", WG_PORT="51820")

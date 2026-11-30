@@ -142,7 +142,7 @@ EOF
 }
 gw_stage() { # каталог → манифест (порядок важен: клиент → sing-box → WireGuard)
   local s=$1
-  py render client "$s" && py render singbox "$s" && py render wg "$s" || return 1
+  py render client "$s" && TT_SB_VERSION="$(sb_version)" py render singbox "$s" && py render wg "$s" || return 1
   "$SB_BIN" check -c "$s/config.json" >>"$LOG" 2>&1 || { err "sing-box отверг новую конфигурацию (журнал: $LOG)"; return 1; }
   gw_units "$s"
   cat <<EOF
@@ -185,12 +185,12 @@ gw_health() {
 gw_apply() {
   local s m rc=0
   [[ $(cf RU_DIRECT 0) == 1 ]] || true
-  s=$(mktemp -d)
+  s=$(mktemp -d) || return 1
   m=$(gw_stage "$s") || { rm -rf "${s:?}"; return 1; }
   apply_manifest "$s" "$m" gw_health || rc=1
   rm -rf "${s:?}"
   (( rc == 0 )) || return "$rc"
-  if [[ $(cf RU_DIRECT 0) == 1 ]]; then systemctl enable --now tt-ru.timer >>"$LOG" 2>&1; else systemctl disable --now tt-ru.timer >>"$LOG" 2>&1; fi
+  if [[ $(cf RU_DIRECT 0) == 1 ]]; then systemctl enable --now tt-ru.timer >>"$LOG" 2>&1 || warn "Не удалось запустить таймер списков"; else systemctl disable --now tt-ru.timer >>"$LOG" 2>&1 || warn "Не удалось остановить таймер списков"; fi
   return "$rc"
 }
 gw_set() { settings_transaction gw_apply "$@"; }
@@ -435,7 +435,7 @@ ru_download() { # effective policy overrides (pairs), one immutable generation
   fi
   chmod 755 "$stage" && chmod 644 "$stage"/*.srs "$stage/sources.conf" || { rm -rf "${stage:?}"; return 1; }
   validation=$(mktemp -d) || { rm -rf "${stage:?}"; return 1; }
-  if ! py render singbox "$validation" RU_GENERATION "$gen" RU_DIRECT 1 "$@" ||
+  if ! TT_SB_VERSION="$(sb_version)" py render singbox "$validation" RU_GENERATION "$gen" RU_DIRECT 1 "$@" ||
      ! "$SB_BIN" check -c "$validation/config.json" >>"$LOG" 2>&1; then
     rm -rf "${stage:?}" "${validation:?}"; warn "Новый набор не прошёл sing-box check"; return 1
   fi
@@ -636,15 +636,30 @@ gw_udp() { # auto|tunnel|block
   gw_set UDP_MODE "$m" || die "Не удалось применить"
   ok "Режим UDP: $m — $([[ $m == tunnel ]] && echo 'UDP идёт через туннель' || echo 'UDP наружу не выпускается, браузеры переходят на TCP')"
 }
-sb_install() { # версия → /usr/local/bin/sing-box
-  local v=${1#v} a tmp
+sb_install() {
+  local v=${1#v} a tmp name digest actual
+  [[ $v =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
   case $(uname -m) in x86_64) a=amd64 ;; aarch64) a=arm64 ;; *) echo "процессор не поддерживается"; return 1 ;; esac
-  tmp=$(mktemp -d)
-  fetch "https://github.com/SagerNet/sing-box/releases/download/v$v/sing-box-$v-linux-$a.tar.gz" "$tmp/sb.tgz" \
-    && tar -xzf "$tmp/sb.tgz" -C "$tmp" && install -m 0755 "$tmp"/sing-box-*/sing-box "$SB_BIN.new" && mv -f "$SB_BIN.new" "$SB_BIN" \
-    || { rm -rf "${tmp:?}"; return 1; }
+  name=sing-box-$v-linux-$a.tar.gz
+  case $v:$a in
+    1.14.6:amd64) digest=273e16c1c7881bee94d71e2e38f5bbb5e14971995fd8dd4e145394bf6d23311b ;;
+    1.14.6:arm64) digest=7c38264607307de3d2d715f231833b329d84720da4cfd820400ff7ec7ca0d5ea ;;
+    *) digest=$(curl -q -fsS --proto '=https' --max-time 30 "https://api.github.com/repos/SagerNet/sing-box/releases/tags/v$v" |
+      python3 -c 'import json,sys; print(next(a.get("digest","") for a in json.load(sys.stdin)["assets"] if a["name"]==sys.argv[1]))' "$name") || return 1
+      digest=${digest#sha256:} ;;
+  esac
+  [[ $digest =~ ^[a-f0-9]{64}$ ]] || { warn "Нет проверяемой SHA256 для sing-box $v"; return 1; }
+  tmp=$(mktemp -d) || return 1
+  if ! fetch "https://github.com/SagerNet/sing-box/releases/download/v$v/$name" "$tmp/sb.tgz" ||
+     ! actual=$(sha256sum "$tmp/sb.tgz") || [[ ${actual%% *} != "$digest" ]] ||
+     ! tar -xzf "$tmp/sb.tgz" -C "$tmp" ||
+     ! install -m 0755 "$tmp"/sing-box-*/sing-box "$SB_BIN.new" ||
+     ! "$SB_BIN.new" version >/dev/null ||
+     ! mv -f "$SB_BIN.new" "$SB_BIN"; then
+    rm -f "$SB_BIN.new"; rm -rf "${tmp:?}"; return 1
+  fi
   rm -rf "${tmp:?}"
-  command -v restorecon >/dev/null 2>&1 && restorecon -F "$SB_BIN"
+  command -v restorecon >/dev/null 2>&1 && restorecon -F "$SB_BIN" || true
   return 0
 }
 sb_version() { "$SB_BIN" version 2>/dev/null | awk 'NR==1{print "v"$3}'; }
@@ -675,10 +690,10 @@ gw_update_singbox() {
   bk=$(mktemp) || return 1
   cp -a "$SB_BIN" "$bk" || { rm -f "$bk"; warn "Не удалось сохранить sing-box"; return 1; }
   run "Загрузка sing-box $want" sb_install "$want" || { rm -f "$bk"; warn "Не удалось — оставлен $cur"; return 1; }
-  if "$SB_BIN" check -c /etc/sing-box/config.json >>"$LOG" 2>&1 && systemctl restart sing-box && gw_health; then
+  if gw_apply && systemctl restart sing-box && gw_health; then
     rm -f "$bk"; ok "sing-box обновлён: $cur → $want"; return 0
   fi
-  if install -m 0755 "$bk" "$SB_BIN.new" && mv -f "$SB_BIN.new" "$SB_BIN" && systemctl restart sing-box >>"$LOG" 2>&1 && gw_health; then
+  if install -m 0755 "$bk" "$SB_BIN.new" && mv -f "$SB_BIN.new" "$SB_BIN" && gw_apply && systemctl restart sing-box >>"$LOG" 2>&1 && gw_health; then
     rm -f "$bk"; warn "sing-box $want не заработал — возвращён $cur"
   else warn "Откат sing-box не подтверждён; копия: $bk"; fi
   return 1
@@ -703,7 +718,7 @@ gw_checks() {
   if [[ $(cf UDP_MODE tunnel) == block ]]; then note "  UDP наружу не выпускается (режим block): браузеры идут по TCP"
   elif py udp-test >/dev/null 2>&1; then ok "UDP проходит через туннель"
   else warn "UDP через туннель не подтверждён (tt → Режим UDP → Проверить)"; fi
-  if [[ $(cf RU_DIRECT 0) == 1 ]]; then ok "Российские сайты идут напрямую"; fi
+  if [[ $(cf RU_DIRECT 0) == 1 ]]; then note "RU-direct включён (фактические маршруты проверяются с клиента)"; fi
   if systemctl is-active --quiet tt-watchdog.timer; then ok "Сторож туннеля включён$([[ -f $ETC/telegram.conf ]] && echo ' · уведомления в Telegram')"; fi
 }
 gw_status() {

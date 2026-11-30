@@ -1,5 +1,6 @@
 name: Проверки
 on:
+  workflow_call:
   push:
     branches: [main]
   pull_request:
@@ -25,15 +26,15 @@ jobs:
       - run: python3 --version && python3 -m unittest discover -s tests -v
 
   singbox:
-    name: Реальные SRS и sing-box 1.14.4
+    name: Реальные SRS и sing-box 1.14.6
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Проверенная версия sing-box
         run: |
-          curl -fsSL --retry 3 --connect-timeout 15 --max-time 180 -o sb.tgz https://github.com/SagerNet/sing-box/releases/download/v1.14.4/sing-box-1.14.4-linux-amd64.tar.gz
-          echo '699a1b510aa4396b2176d32d1181920399ebf1e267835da6f3b598d0f7c24968  sb.tgz' | sha256sum -c
+          curl -fsSL --retry 3 --connect-timeout 15 --max-time 180 -o sb.tgz https://github.com/SagerNet/sing-box/releases/download/v1.14.6/sing-box-1.14.6-linux-amd64.tar.gz
+          echo '273e16c1c7881bee94d71e2e38f5bbb5e14971995fd8dd4e145394bf6d23311b  sb.tgz' | sha256sum -c
           tar -xzf sb.tgz
-          echo "$PWD/sing-box-1.14.4-linux-amd64" >>"$GITHUB_PATH"
+          echo "$PWD/sing-box-1.14.6-linux-amd64" >>"$GITHUB_PATH"
       - name: Проверка реальных наборов и конфигураций
         run: python3 tests/check_singbox.py

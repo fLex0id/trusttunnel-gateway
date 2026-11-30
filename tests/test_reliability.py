@@ -120,9 +120,9 @@ source "$(dirname "$1")/gateway.sh"
 RULES_DIR="$ROOT/rules"
 mkdir "$RULES_DIR"
 printf 'old' >"$RULES_DIR/a.srs"
-py() { printf 'domain a first\\ndomain b second\\n'; }
+py() { [[ $1 == sets-init ]] || printf 'domain a https://example.com/first\\ndomain b https://example.com/second\\n'; }
 ru_fetch() {
-  [[ $1 == first ]] || return 1
+  [[ $1 == https://example.com/first ]] || return 1
   printf 'new' >"$2"
   echo 10
 }
@@ -138,7 +138,7 @@ source "$(dirname "$1")/gateway.sh"
 RULES_DIR="$ROOT/rules"
 mkdir "$RULES_DIR"
 printf 'old' >"$RULES_DIR/a.srs"
-py() { printf 'domain a first\\n'; }
+py() { [[ $1 == sets-init ]] || printf 'domain a https://example.com/first\\n'; }
 ru_fetch() { printf 'new' >"$2"; echo 4; }
 ru_count() { echo 10; }
 note() { :; }
@@ -167,6 +167,50 @@ grep -q '^delete table ip6 tt_block6$' "$ROOT/nft" &&
 grep -q 'tproxy to :14205' "$ROOT/nft" &&
 grep -q '^route replace local' "$ROOT/ip" &&
 ! grep -Eq 'rule del|route flush|rule add' "$ROOT/ip"
+""")
+
+    def test_generation_activation_after_validation(self):
+        self.shell("""
+source "$(dirname "$1")/gateway.sh"
+RULES_DIR="$ROOT/rules"
+mkdir "$RULES_DIR"
+printf 'old' >"$RULES_DIR/a.srs"
+py() {
+  case $1 in sets-init) : ;; sets) echo 'domain a https://example.com/a' ;;
+    render) printf '{}' >"$3/config.json" ;; *) return 1 ;; esac
+}
+ru_fetch() { printf 'new' >"$2"; echo 10; }
+ru_count() { echo 10; }
+note() { :; }
+sb_version() { echo v1.14.6; }
+SB_BIN=sb_mock
+sb_mock() { [[ $1 == check ]] && [[ -f $3 ]] && touch "$ROOT/validated"; }
+gw_set() {
+  [[ -f $ROOT/validated && $1 == RU_GENERATION && -f $RULES_DIR/$2/a.srs ]] || return 1
+  CFG[RU_GENERATION]=$2
+}
+ru_gc() { :; }
+ru_download && [[ $RU_CHANGED == 1 && $(cat "$RULES_DIR/a.srs") == old ]] &&
+[[ $(cat "$(ru_active_dir)/a.srs") == new ]]
+""")
+
+    def test_generation_check_failure_keeps_previous(self):
+        self.shell("""
+source "$(dirname "$1")/gateway.sh"
+RULES_DIR="$ROOT/rules"
+mkdir "$RULES_DIR"
+printf 'old' >"$RULES_DIR/a.srs"
+py() {
+  case $1 in sets-init) : ;; sets) echo 'domain a https://example.com/a' ;;
+    render) printf '{}' >"$3/config.json" ;; *) return 1 ;; esac
+}
+ru_fetch() { printf 'new' >"$2"; echo 10; }
+ru_count() { echo 10; }
+note() { :; }
+sb_version() { echo v1.14.6; }
+SB_BIN=false
+gw_set() { touch "$ROOT/activated"; }
+! ru_download && [[ ! -e $ROOT/activated && $(cat "$RULES_DIR/a.srs") == old && $RU_CHANGED == 0 ]]
 """)
 
     def test_verify_script(self):

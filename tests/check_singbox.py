@@ -31,11 +31,13 @@ def main():
             tt.rule_count([kind, decoded])
         for mode in ("tunnel", "block"):
             for direct in ("0", "1"):
-                cfg = tt.build_singbox({"RU_DIRECT": direct, "UDP_MODE": mode, "DOH": "quad9"})
-                path = os.path.join(tmp, "config.json")
-                with open(path, "w") as fh:
-                    json.dump(cfg, fh)
-                run("sing-box", "check", "-c", path)
+                for geo in ("0", "1"):
+                    cfg = tt.build_singbox({"RU_DIRECT": direct, "UDP_MODE": mode, "DOH": "quad9", "RU_GEOIP": geo})
+                    path = os.path.join(tmp, "config.json")
+                    with open(path, "w") as fh:
+                        json.dump(cfg, fh)
+                    run("sing-box", "check", "-c", path)
+
 
 
 if __name__ == "__main__":

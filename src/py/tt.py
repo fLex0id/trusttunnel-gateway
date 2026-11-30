@@ -719,6 +719,8 @@ def validate_endpoint(ep):
     for key in ("hostname", "username", "password"):
         if not isinstance(ep.get(key), str) or not ep[key]:
             die("отсутствует поле " + key)
+    if not (HOST_RE.fullmatch(ep["hostname"]) or is_ip(ep["hostname"])):
+        die("некорректное имя сервера")
     if ep.get("upstream_protocol", "http2") not in ("http2", "http3"):
         die("протокол: http2 или http3")
     if ep.get("skip_verification", False) is not False:
@@ -773,8 +775,6 @@ def ep_save(ep):
             die("в параметрах сервера нет поля %s" % k)
     if not isinstance(ep["addresses"], list):
         ep["addresses"] = [ep["addresses"]]
-    if not (HOST_RE.match(ep["hostname"]) or is_ip(ep["hostname"])):
-        die("некорректный адрес сервера: %s" % ep["hostname"])
     validate_endpoint(ep)
     ep["has_ipv6"] = False   # IPv6 через шлюз не пропускается
     write_file(EP_FILE, json.dumps(ep, ensure_ascii=False, indent=2), 0o600)
@@ -1073,6 +1073,9 @@ def build_singbox(c):
     dns = {"servers": servers, "final": "dns-remote", "strategy": "ipv4_only"}
     if dns_rules:
         dns["rules"] = dns_rules
+        version = re.fullmatch(r"v?(\d+)\.(\d+)\.\d+", os.environ.get("TT_SB_VERSION", ""))
+        if version and tuple(map(int, version.groups())) < (1, 14):
+            dns["independent_cache"] = True
     route = {"rules": rules, "final": "proxy",
              "default_domain_resolver": {"server": "dns-remote", "strategy": "ipv4_only"}}
     if rule_sets:

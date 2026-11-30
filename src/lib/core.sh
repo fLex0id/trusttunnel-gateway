@@ -399,8 +399,7 @@ self_update() {
     ok "tt обновлён: $SELF_VERSION → $new"; return 0
   fi
   if install -m 0755 "$tmp/previous" "$BIN.new" && mv -f "$BIN.new" "$BIN"; then
-    py_install && conf_load
-    if role_apply >>"$LOG" 2>&1; then
+    if py_install && conf_load && role_apply >>"$LOG" 2>&1; then
       rm -rf "${tmp:?}"; warn "Обновление не применилось — возвращена версия $SELF_VERSION"
     else
       warn "Старая версия восстановлена, но проверка конфигурации не прошла (копия: $tmp)"
