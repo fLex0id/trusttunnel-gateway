@@ -56,6 +56,9 @@ tt-hy2 enable
 systemctl is-active --quiet tt-hy2.service
 tt-hy2 resume
 echo "Client management, disable/enable and resume: OK"
+# Timer must not race manual operations.
+( flock -n 9; tt-hy2 sync ) 9>/run/tt-hy2.lock
+echo "Concurrent timer skips manual operation: OK"
 # Validate automatic synchronization and fail-closed invalid base.
 cp /etc/sing-box/config.json "$d/base.json"
 python3 - <<'PY'

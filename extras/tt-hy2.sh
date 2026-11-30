@@ -157,7 +157,7 @@ prepare() (
   # Base gateway updates use this lock. Do not read a pending config/generation.
   exec 7>/run/tt.lock
   flock -w 60 7 || die "Основной шлюз занят"
-  local host cert key tmp
+  local host cert key tmp stamp
   host=$(get_setting host) && cert=$(get_setting cert) && key=$(get_setting key) || return 1
   validate_cert "$host" "$cert" "$key" || die "TLS: неверная цепочка, имя, ключ или срок сертификата"
   tmp=$(mktemp "$DIR/.config.XXXXXX") || return 1
@@ -167,6 +167,8 @@ prepare() (
   runuser -u "$RUN_USER" -- "$SB" check -c "$tmp" || return 1
   guard || return 1
   if ! cmp -s "$tmp" "$DIR/config.json"; then mv -f "$tmp" "$DIR/config.json" || return 1; fi
+  stamp=$(stat -Lc "%d:%i:%s:%Y" "$SB") || return 1
+  printf "%s\n" "$stamp" >"$DIR/.binary-stamp.new" && mv -f "$DIR/.binary-stamp.new" "$DIR/binary-stamp" || return 1
 )
 healthy() {
   local port _i
@@ -215,7 +217,7 @@ EOF
 [Unit]
 Description=Synchronize Hysteria2 policy and renewed TLS certificates
 [Timer]
-OnBootSec=30s
+OnActiveSec=30s
 OnUnitInactiveSec=30s
 [Install]
 WantedBy=timers.target
@@ -275,13 +277,13 @@ PY
 }
 sync_mod() {
   local before after
-  before=$(sha256sum "$DIR/config.json" 2>/dev/null || true)
+  before=$(sha256sum "$DIR/config.json" "$DIR/binary-stamp" 2>/dev/null || true)
   if ! (prepare); then
     systemctl stop "$UNIT" || true
     note "Синхронизация не удалась; Hysteria2 остановлен во избежание устаревшей политики."
     return 1
   fi
-  after=$(sha256sum "$DIR/config.json") || { systemctl stop "$UNIT" || true; return 1; }
+  after=$(sha256sum "$DIR/config.json" "$DIR/binary-stamp") || { systemctl stop "$UNIT" || true; return 1; }
   if systemctl is-active --quiet "$UNIT"; then
     if [[ $before != "$after" ]]; then systemctl restart "$UNIT" && healthy; fi
   elif systemctl is-enabled --quiet "$UNIT"; then
@@ -408,7 +410,11 @@ main() {
   # ExecStartPre must not acquire the operation lock held by systemctl callers.
   if [[ ${1:-} == prepare ]]; then prepare; return; fi
   exec 9>/run/tt-hy2.lock
-  flock -n 9 || die "Другая операция уже выполняется"
+  if [[ ${1:-} == sync ]]; then
+    flock -n 9 || { note "Мод занят — следующая синхронизация по таймеру"; return 0; }
+  else
+    flock -w 90 9 || die "Другая операция уже выполняется"
+  fi
   case ${1:-} in
     install) install_mod "${2:-}" "${3:-443}" "${4:-iphone}" "${5:-}" "${6:-}" ;;
     resume) activate_mod ;;
