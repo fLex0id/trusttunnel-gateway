@@ -202,7 +202,7 @@ gw_set() { settings_transaction gw_apply "$@"; }
 # ── правила перехвата (PostUp/PostDown интерфейса wg0) ───────────────────────
 wg_config_base() {
   local base
-  base=$(sed -n 's/^Address = \([0-9.]*\)\.1\/24$/\1/p' "/etc/wireguard/$WG_IF.conf") || return 1
+  base=$(sed -n 's/^Address = \([0-9.]*\)\.1\/24$/\1/p' "${WG_CONF_PATH:-/etc/wireguard/$WG_IF.conf}") || return 1
   v_base "$base" || return 1
   printf '%s\n' "$base"
 }
@@ -221,7 +221,7 @@ gw_rules() {
   esac
   # Read the deployed files, not the pending tt.conf (including during rollback).
   base=$(wg_config_base) || return 1
-  port=$(python3 -c 'import json; c=json.load(open("/etc/sing-box/config.json")); print(next(i["listen_port"] for i in c["inbounds"] if i.get("tag")=="tproxy-in"))') || return 1
+  port=$(python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); print(next(i["listen_port"] for i in c["inbounds"] if i.get("tag")=="tproxy-in"))' "${SB_CONF_PATH:-/etc/sing-box/config.json}") || return 1
   v_port "$port" || return 1
   # Both tables are replaced in a single nft transaction, preserving the old ones on error.
   nft -f - <<NFT || return 1

@@ -72,3 +72,16 @@ jobs:
           sudo apt-get install -y --no-install-recommends nftables iproute2
           id ttclient >/dev/null 2>&1 || sudo useradd -r -M -s /usr/sbin/nologin ttclient
           sudo unshare -n bash -c 'set -e; ip link set lo up; ip address add 192.0.2.2/32 dev lo; python3 tests/check_trusttunnel.py "$1"' check "$RUNNER_TEMP/tt-bins"
+
+      - name: Полный путь WireGuard / TPROXY / sing-box / TrustTunnel и DNS
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends wireguard-tools dnsutils
+          python3 build.py
+          curl -q -fsSL --retry 3 --max-time 180 -o "$RUNNER_TEMP/tt-bins/sb.tgz" https://github.com/SagerNet/sing-box/releases/download/v1.14.6/sing-box-1.14.6-linux-amd64.tar.gz
+          cd "$RUNNER_TEMP/tt-bins"
+          echo '273e16c1c7881bee94d71e2e38f5bbb5e14971995fd8dd4e145394bf6d23311b  sb.tgz' | sha256sum -c
+          tar -xzf sb.tgz
+          install -m 755 sing-box-1.14.6-linux-amd64/sing-box sing-box
+          cd "$GITHUB_WORKSPACE"
+          sudo unshare -n -m --propagation private bash -c 'set -e; ip link set lo up; python3 tests/check_gateway.py "$1"' check "$RUNNER_TEMP/tt-bins"
