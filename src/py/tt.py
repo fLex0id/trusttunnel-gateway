@@ -610,8 +610,8 @@ def rule_count(args):
         for rule in rules:
             if not isinstance(rule, dict) or rule.get("type", "default") != "default" or rule.get("invert", False):
                 raise ValueError("unexpected rule type or inversion")
-            if set(rule) - keys - {"type", "invert"}:
-                raise ValueError("unexpected selector")
+            if set(rule) - keys - {"type", "invert"} or not keys & set(rule):
+                raise ValueError("unexpected or empty selector")
             for key in keys & set(rule):
                 values = rule[key]
                 if isinstance(values, str):
@@ -780,23 +780,66 @@ def make_doh(tag, host, sni, path, port, detour=None):
     return srv, boot
 
 
+def normalize_domain(raw):
+    item = raw.strip().lower()
+    if "://" in item:
+        parsed = urlsplit(item)
+        if parsed.scheme not in ("http", "https") or parsed.username or parsed.password or not parsed.hostname:
+            raise ValueError("invalid URL")
+        item = parsed.hostname
+    item = item.lstrip(".").rstrip(".")
+    item = item.encode("idna").decode("ascii")
+    labels = item.split(".")
+    if len(item) > 253 or not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in labels):
+        raise ValueError("invalid domain")
+    if is_ip(item):
+        raise ValueError("IP address is not a domain")
+    return item
+
+
+def domain_normalize(args):
+    try:
+        if len(args) != 1:
+            raise ValueError("expected one domain")
+        print(normalize_domain(args[0]))
+    except (ValueError, UnicodeError):
+        die("некорректный домен")
+    return 0
+
+
 def read_domains(path):
     out = []
     try:
         lines = read_text(path).splitlines()
-    except OSError:
+    except FileNotFoundError:
         return out
     for raw in lines:
-        item = raw.split("#", 1)[0].strip().lower().lstrip(".")
+        item = raw.split("#", 1)[0].strip()
         if not item:
             continue
         try:
-            item = item.encode("idna").decode("ascii")
-        except UnicodeError:
+            item = normalize_domain(item)
+        except (ValueError, UnicodeError):
+            warn("некорректный домен в %s" % path)
             continue
-        if re.fullmatch(r"[a-z0-9]([a-z0-9._-]*[a-z0-9])?", item) and item not in out:
+        if item not in out:
             out.append(item)
     return out
+
+
+def domain_change(args):
+    if len(args) != 2 or args[0] not in ("direct", "proxy", "del"):
+        die("domain-change: direct|proxy|del DOMAIN")
+    try:
+        kind, dom = args[0], normalize_domain(args[1])
+        for name, path in (("direct", EXC_DIRECT), ("proxy", EXC_PROXY)):
+            items = [item for item in read_domains(path) if item != dom]
+            if kind == name:
+                items.append(dom)
+            write_file(path, "".join(item + "\n" for item in items), 0o600)
+    except (OSError, ValueError, UnicodeError) as exc:
+        die("не удалось изменить исключения: %s" % exc)
+    return 0
 
 
 def build_singbox(c):
@@ -1044,7 +1087,8 @@ def render(args):
 
 COMMANDS = {
     "render": render, "creds": creds_cmd, "key-encode": key_encode, "decoy": decoy, "users": users_table,
-    "ep": ep_cmd, "sets": wanted_sets, "rule-count": rule_count, "next-ip": next_ip, "clients": clients_table, "udp-test": udp_test,
+    "ep": ep_cmd, "sets": wanted_sets, "rule-count": rule_count,
+    "domain-normalize": domain_normalize, "domain-change": domain_change, "next-ip": next_ip, "clients": clients_table, "udp-test": udp_test,
 }
 
 

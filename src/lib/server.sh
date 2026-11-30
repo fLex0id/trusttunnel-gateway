@@ -351,15 +351,7 @@ u_limits() {
 }
 
 # ── настройки ────────────────────────────────────────────────────────────────
-srv_set() { # srv_set КЛЮЧ ЗНАЧЕНИЕ … — изменить и применить; при сбое вернуть прежнее
-  local -A old=(); local k
-  for ((k = 1; k < $#; k += 2)); do old[${!k}]=${CFG[${!k}]:-}; done
-  conf_set "$@" || return 1
-  srv_apply && return 0
-  for k in "${!old[@]}"; do conf_set "$k" "${old[$k]}"; done
-  srv_apply >>"$LOG" 2>&1 || true
-  return 1
-}
+srv_set() { settings_transaction srv_apply "$@"; }
 s_dns() {
   dns_explain_app; note "Сейчас: $(dns_name "$(cf APP_DNS)")"
   APP_DNS=$(cf APP_DNS); pick_app_dns

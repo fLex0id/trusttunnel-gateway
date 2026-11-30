@@ -187,15 +187,7 @@ gw_apply() {
   if [[ $(cf RU_DIRECT 0) == 1 ]]; then systemctl enable --now tt-ru.timer >>"$LOG" 2>&1; else systemctl disable --now tt-ru.timer >>"$LOG" 2>&1; fi
   return "$rc"
 }
-gw_set() { # gw_set КЛЮЧ ЗНАЧЕНИЕ … — изменить, применить; при сбое вернуть прежнее
-  local -A old=(); local k
-  for ((k = 1; k < $#; k += 2)); do old[${!k}]=${CFG[${!k}]:-}; done
-  conf_set "$@" || return 1
-  gw_apply && return 0
-  for k in "${!old[@]}"; do conf_set "$k" "${old[$k]}"; done
-  gw_apply >>"$LOG" 2>&1 || true
-  return 1
-}
+gw_set() { settings_transaction gw_apply "$@"; }
 
 # ── правила перехвата (PostUp/PostDown интерфейса wg0) ───────────────────────
 gw_rules() {
@@ -392,24 +384,35 @@ ru_enable() {
   ok "Российские сайты идут напрямую · DNS: $(ru_dns_name "$(cf RU_DNS yandex)" "$(cf RU_DNS_CUSTOM)") · списки обновляются раз в неделю"
 }
 ru_disable() { gw_set RU_DIRECT 0 && ok "Режим выключен: весь трафик идёт через TrustTunnel (списки и исключения сохранены)"; }
-norm_dom() { local d=${1,,}; d=${d#http://}; d=${d#https://}; d=${d%%/*}; d=${d#.}; [[ $d =~ ^[[:alnum:]]([[:alnum:]._-]*[[:alnum:]])?$ ]] && printf '%s' "$d"; }
-ru_exc_add() { # direct|proxy [домен]
-  local kind=$1 d=${2:-} file other
+norm_dom() { py domain-normalize "$1"; }
+ru_exc_change() {
+  local kind=$1 d=$2 bk
+  bk=$(mktemp -d) || return 1
+  snapshot_files "$bk" "$ETC" ru-direct.list ru-proxy.list || { rm -rf "${bk:?}"; return 1; }
+  if py domain-change "$kind" "$d" &&
+     { [[ $(cf RU_DIRECT 0) != 1 ]] || gw_apply >>"$LOG" 2>&1; }; then
+    rm -rf "${bk:?}"; return 0
+  fi
+  if restore_files "$bk" "$ETC" ru-direct.list ru-proxy.list &&
+     { [[ $(cf RU_DIRECT 0) != 1 ]] || gw_apply >>"$LOG" 2>&1; }; then
+    rm -rf "${bk:?}"; warn "Прежние исключения восстановлены"
+  else
+    warn "Откат исключений не подтверждён; копия: $bk"
+  fi
+  return 1
+}
+ru_exc_add() {
+  local kind=$1 d=${2:-}
   [[ -n $d ]] || ask d "Домен (поддомены тоже)" "" "" ""
-  d=$(norm_dom "$d") || die "Некорректный домен"
-  if [[ $kind == direct ]]; then file=$EXC_D; other=$EXC_P; else file=$EXC_P; other=$EXC_D; fi
-  touch "$file" "$other"
-  grep -vxF "$d" "$other" >"$other.tmp" || true; mv -f "$other.tmp" "$other"
-  grep -qxF "$d" "$file" || echo "$d" >>"$file"
-  gw_apply >>"$LOG" 2>&1 || die "Не удалось применить (журнал: $LOG)"
-  ok "$d и поддомены: всегда $([[ $kind == direct ]] && echo напрямую || echo 'через туннель')"
+  d=$(norm_dom "$d") || return 1
+  ru_exc_change "$kind" "$d" || return 1
+  ok "$d и поддомены: $([[ $kind == direct ]] && echo напрямую || echo 'через туннель')$([[ $(cf RU_DIRECT 0) == 1 ]] || echo ' (после включения режима РФ)')"
 }
 ru_exc_del() {
-  local d=${1:-} f
+  local d=${1:-}
   [[ -n $d ]] || { ru_exc_list; echo; ask d "Какой домен убрать" "" "" ""; }
-  d=$(norm_dom "$d") || die "Некорректный домен"
-  for f in "$EXC_D" "$EXC_P"; do [[ -f $f ]] && { grep -vxF "$d" "$f" >"$f.tmp" || true; mv -f "$f.tmp" "$f"; }; done
-  gw_apply >>"$LOG" 2>&1 || die "Не удалось применить (журнал: $LOG)"
+  d=$(norm_dom "$d") || return 1
+  ru_exc_change del "$d" || return 1
   ok "$d убран из исключений"
 }
 ru_exc_list() {
