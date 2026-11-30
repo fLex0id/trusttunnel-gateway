@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""Build a standalone Hysteria2 + TrustTunnel edition from the shared audited sources."""
+import hashlib
+import pathlib
+import re
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+def read(path):
+    return (ROOT / path).read_text(encoding="utf-8")
+def replace_once(text, old, new):
+    if text.count(old) != 1:
+        raise ValueError("Shared source changed: " + old[:80])
+    return text.replace(old, new, 1)
+def func(text, name):
+    lines = text.splitlines(keepends=True)
+    start = next(i for i, line in enumerate(lines) if line.startswith(name + "() {"))
+    if lines[start].rstrip().endswith("}"):
+        return lines[start]
+    end = next(i for i in range(start+1, len(lines)) if lines[i].rstrip() == "}")
+    return "".join(lines[start:end+1])
+def heredoc(name, text, tag):
+    assert tag not in text.splitlines()
+    return f"{name}() {{\n  cat <<'{tag}'\n{text.rstrip()}\n{tag}\n}}\n"
+def main():
+    ver = read("hyt/VERSION").strip()
+    assert re.fullmatch(r"\d+\.\d+\.\d+", ver)
+    py = read("src/py/tt.py")
+    py = replace_once(py, "def build_singbox(c):", "def build_base_singbox(c):")
+    # Keep one shared routing implementation, replacing only the ingress.
+    py = replace_once(py, '        else:\n            try:\n                ep = endpoint_from_toml(read_text(src))', '        elif src.startswith("tt://"):\n            die("Используйте ключ ttgw: из команды hyt key ИМЯ, а не ссылку приложения tt://")\n        else:\n            try:\n                ep = endpoint_from_toml(read_text(src))')
+    py = replace_once(py, 'src = (args[1] if len(args) > 1 else "").strip()', 'src = (sys.stdin.read(65537) if len(args) > 1 and args[1] == "-" else (args[1] if len(args) > 1 else "")).strip()\n        if len(src) > 65536: die("Слишком длинный ключ")')
+    py = replace_once(py, 'data = zlib.decompress(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))).decode("utf-8")', 'dec = zlib.decompressobj()\n                data = dec.decompress(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)), 262145).decode("utf-8")\n                if not dec.eof or dec.unused_data or len(data) > 262144: raise ValueError("invalid key size")')
+    py = replace_once(py, 'die("не удалось прочитать %s: %s" % (src, exc.strerror))', 'die("не удалось прочитать экспорт: %s" % exc.strerror)')
+    py = replace_once(py, 'die("файл %s — не экспорт TrustTunnel (%s)" % (src, exc))', 'die("файл не является экспортом TrustTunnel")')
+    py = replace_once(py, 'COMMANDS = {', read("hyt/ingress.py") + "\n\nCOMMANDS = {\n    'hy': hy_cmd,")
+    ui = read("src/lib/ui.sh")
+    core = read("src/lib/core.sh").replace("BIN=/usr/local/sbin/tt\n", "BIN=/usr/local/sbin/hyt\n")
+    # Firewall and update ownership is handled by the edition-specific code.
+    for name in ("fw_open","fw_close","self_update","verify_script"):
+        core = replace_once(core,func(core,name),"")
+    srv = read("src/lib/server.sh")
+    srv = replace_once(srv, 'fw_open 80/tcp "$PORT/tcp" "$PORT/udp"; ok', 'fw_open 80/tcp "$PORT/tcp" "$PORT/udp" || die "Не удалось открыть порты"; ok')
+    srv = replace_once(srv, 'fw_close "$(srv_port)/tcp" "$(srv_port)/udp"', 'fw_close "$(srv_port)/tcp" "$(srv_port)/udp" 80/tcp || return 1')
+    gw = read("src/lib/gateway.sh")
+    names = """onoff ep_host ep_info doh_name ru_dns_name dns_explain_tunnel dns_explain_ru pick_doh v_ru_custom pick_ru_dns gw_exit_ip gw_apply gw_set gw_guard ru_count ru_fetch ru_active_dir ru_gc ru_download ru_update ru_enable ru_disable norm_dom ru_exc_change ru_exc_add ru_exc_del ru_exc_list ru_status tunnel_alive watchdog endpoint_rollback gw_repin udp_works gw_udp sb_install sb_version gw_update_client gw_update_singbox""".split()
+    shared = "\n".join(func(gw,n) for n in names)
+    overlay = read("hyt/main.sh")
+    out = "#!/usr/bin/env bash\n# hyt: standalone Hysteria2 + TrustTunnel\nset -uo pipefail\nexport PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\numask 077\n"
+    out += "SELF_VERSION=" + ver + "\nPY_SHA=" + hashlib.sha256(py.encode()).hexdigest()[:16] + "\n"
+    out += "\n".join((ui,core,srv,shared,overlay,heredoc("py_source",py,"HYT_PY_EOF"),heredoc("gpg_key",read("src/keys/adguard-trusttunnel.asc"),"HYT_GPG_EOF"),'main "$@"\n'))
+    dest = ROOT / "dist"
+    dest.mkdir(exist_ok=True)
+    p = dest / "hyt.sh"
+    p.write_text(out, encoding="utf-8")
+    p.chmod(0o755)
+    (dest/"hyt.sh.sha256").write_text(hashlib.sha256(p.read_bytes()).hexdigest()+"  hyt.sh\n")
+    print("Built hyt", ver, len(out), "characters")
+if __name__=="__main__":
+    main()
