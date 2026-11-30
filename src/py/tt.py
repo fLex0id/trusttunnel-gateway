@@ -972,7 +972,8 @@ def render_wg(out):
     key = read_text(os.path.join(ETC, "wg.key")).strip()
     lines = ["# Создано tt. Клиенты: tt → Клиенты WireGuard.", "[Interface]", "Address = %s.1/24" % base,
              "ListenPort = %s" % c.get("WG_PORT", "51820"), "PrivateKey = %s" % key,
-             "PostUp = /usr/local/sbin/tt rules up", "PostDown = /usr/local/sbin/tt rules down", ""]
+             "# TPROXY port: %s" % c.get("TPROXY_PORT", "14205"),
+             "PreUp = /usr/local/sbin/tt rules up", "PostDown = /usr/local/sbin/tt rules down", ""]
     for name, ip, pub, psk in peers():
         lines += ["# %s" % name, "[Peer]", "PublicKey = %s" % pub]
         if psk:

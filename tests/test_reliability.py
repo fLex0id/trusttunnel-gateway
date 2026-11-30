@@ -146,6 +146,29 @@ note() { :; }
 [[ $(cat "$RULES_DIR/a.srs") == old && $RU_CHANGED == 0 ]]
 """)
 
+    def test_gateway_rules_replaced_atomically(self):
+        self.shell("""
+source "$(dirname "$1")/gateway.sh"
+wg_config_base() { echo 10.11.42; }
+python3() { echo 14205; }
+nft() {
+  [[ $1 == -f && $2 == - ]] || return 7
+  cat >"$ROOT/nft"
+}
+ip() {
+  printf '%s\\n' "$*" >>"$ROOT/ip"
+  if [[ $1 == rule && $2 == show ]]; then
+    echo '100: from all fwmark 0x1 lookup 100'
+  fi
+}
+gw_rules up || exit 1
+grep -q '^delete table ip tt_tproxy$' "$ROOT/nft" &&
+grep -q '^delete table ip6 tt_block6$' "$ROOT/nft" &&
+grep -q 'tproxy to :14205' "$ROOT/nft" &&
+grep -q '^route replace local' "$ROOT/ip" &&
+! grep -Eq 'rule del|route flush|rule add' "$ROOT/ip"
+""")
+
     def test_verify_script(self):
         self.shell("""
 cd "$ROOT" || exit 1

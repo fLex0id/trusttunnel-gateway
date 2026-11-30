@@ -246,6 +246,8 @@ class GatewayTest(Base):
         wg = rd(os.path.join(out, "wg0.conf"))
         self.assertLess(wg.index("PA"), wg.index("PB"))
         self.assertIn("ListenPort = 51820", wg)
+        self.assertIn("PreUp = /usr/local/sbin/tt rules up", wg)
+        self.assertIn("# TPROXY port: 14205", wg)
         rc, ip = self.run_cmd("next-ip")
         self.assertEqual(ip.strip(), "10.9.8.3")
 

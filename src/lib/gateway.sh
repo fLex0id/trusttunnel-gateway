@@ -159,9 +159,11 @@ wg0.conf|/etc/wireguard/$WG_IF.conf|600|root:root|wg
 EOF
 }
 wg_sync() { # пиры и ключи — без разрыва; смена адреса подсети — перезапуск интерфейса
-  systemctl enable "wg-quick@$WG_IF" >>"$LOG" 2>&1 || true
-  if ip link show "$WG_IF" >/dev/null 2>&1 && ip -4 addr show "$WG_IF" | grep -q " $(cf WG_BASE 10.11.42).1/24"; then
-    wg syncconf "$WG_IF" <(wg-quick strip "$WG_IF") >>"$LOG" 2>&1
+  local base
+  base=$(wg_config_base) || return 1
+  systemctl enable "wg-quick@$WG_IF" >>"$LOG" 2>&1 || return 1
+  if ip link show "$WG_IF" >/dev/null 2>&1 && ip -4 addr show "$WG_IF" | grep -Fq " $base.1/24"; then
+    wg syncconf "$WG_IF" <(wg-quick strip "$WG_IF") >>"$LOG" 2>&1 && gw_rules up
   else
     systemctl restart "wg-quick@$WG_IF" >>"$LOG" 2>&1
   fi
@@ -175,6 +177,8 @@ gw_health() {
   [[ -n $ip ]] || { err "Через туннель нет выхода в интернет (адрес, логин, пароль сервера?)"; journalctl -u trusttunnel-client -n 15 --no-pager >>"$LOG" 2>&1; return 1; }
   GW_EXIT_IP=$ip
   ip link show "$WG_IF" >/dev/null 2>&1 || { err "WireGuard не поднялся"; return 1; }
+  nft list table ip tt_tproxy >/dev/null 2>&1 && nft list table ip6 tt_block6 >/dev/null 2>&1 && nft list table inet tt_guard >/dev/null 2>&1 ||
+    { err "Не найдены защитные таблицы nftables"; return 1; }
 }
 gw_apply() {
   local s m rc=0
@@ -190,18 +194,36 @@ gw_apply() {
 gw_set() { settings_transaction gw_apply "$@"; }
 
 # ── правила перехвата (PostUp/PostDown интерфейса wg0) ───────────────────────
+wg_config_base() {
+  local base
+  base=$(sed -n 's/^Address = \([0-9.]*\)\.1\/24$/\1/p' "/etc/wireguard/$WG_IF.conf") || return 1
+  v_base "$base" || return 1
+  printf '%s\n' "$base"
+}
 gw_rules() {
-  local base port
-  base=$(cf WG_BASE 10.11.42); port=$(cf TPROXY_PORT 14205)
-  while ip rule del fwmark "$TPROXY_MARK" lookup "$TPROXY_TABLE" 2>/dev/null; do :; done
-  ip route flush table "$TPROXY_TABLE" 2>/dev/null
-  nft delete table ip tt_tproxy 2>/dev/null
-  nft delete table ip6 tt_block6 2>/dev/null
-  [[ ${1:-} == up ]] || return 0
-  ip rule add fwmark "$TPROXY_MARK" lookup "$TPROXY_TABLE" priority 100 || return 1
-  ip route add local 0.0.0.0/0 dev lo table "$TPROXY_TABLE" || return 1
-  # Весь трафик устройств — в sing-box; что не перехвачено, наружу не выходит (kill switch). IPv6 — запрещён.
+  local base port existing
+  case ${1:-} in
+    down)
+      # PostDown runs after removal of wg0. If the interface is still present, keep the protection.
+      if ip link show "$WG_IF" >/dev/null 2>&1; then warn "WireGuard ещё активен — защитные правила оставлены"; return 1; fi
+      while ip rule del fwmark "$TPROXY_MARK" lookup "$TPROXY_TABLE" priority 100 2>/dev/null; do :; done
+      ip route flush table "$TPROXY_TABLE" 2>/dev/null || true
+      nft delete table ip tt_tproxy 2>/dev/null || true
+      nft delete table ip6 tt_block6 2>/dev/null || true
+      return 0 ;;
+    up) ;;
+    *) return 1 ;;
+  esac
+  # Read the deployed files, not the pending tt.conf (including during rollback).
+  base=$(wg_config_base) || return 1
+  port=$(python3 -c 'import json; c=json.load(open("/etc/sing-box/config.json")); print(next(i["listen_port"] for i in c["inbounds"] if i.get("tag")=="tproxy-in"))') || return 1
+  v_port "$port" || return 1
+  # Both tables are replaced in a single nft transaction, preserving the old ones on error.
   nft -f - <<NFT || return 1
+table ip tt_tproxy
+delete table ip tt_tproxy
+table ip6 tt_block6
+delete table ip6 tt_block6
 table ip tt_tproxy {
   chain prerouting {
     type filter hook prerouting priority mangle; policy accept;
@@ -231,6 +253,11 @@ table ip6 tt_block6 {
   chain forward { type filter hook forward priority filter; policy accept; iifname "$WG_IF" counter drop; oifname "$WG_IF" counter drop; }
 }
 NFT
+  ip route replace local 0.0.0.0/0 dev lo table "$TPROXY_TABLE" || return 1
+  existing=$(ip rule show fwmark "$TPROXY_MARK" lookup "$TPROXY_TABLE") || return 1
+  if ! grep -Eq '^100:' <<<"$existing"; then
+    ip rule add fwmark "$TPROXY_MARK" lookup "$TPROXY_TABLE" priority 100 || return 1
+  fi
 }
 
 # Защита от утечки: при недоступном сервере клиент TrustTunnel в режиме SOCKS выпускает
