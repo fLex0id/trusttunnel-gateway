@@ -46,7 +46,10 @@ rules() {
   if [[ -n $existing ]] && ! grep -Eq "^$PRIO:[[:space:]]+from all fwmark $MARK lookup $TABLE$" <<<"$existing"; then
     echo "Policy routing priority $PRIO already occupied" >&2; return 1
   fi
-  routes=$(ip -j -4 route show table "$TABLE" 2>/dev/null) || { [[ -n $routes ]] || routes='[]'; }
+  if ! routes=$(ip -j -4 route show table "$TABLE" 2>/dev/null); then
+    # iproute2 6.1 emits "[" for a missing table, newer releases emit "[]".
+    case $routes in ''|'['|'[]') routes='[]' ;; *) return 1 ;; esac
+  fi
   if ! python3 -c 'import json,sys; r=json.loads(sys.argv[1]); sys.exit(not (not r or len(r)==1 and r[0].get("type")=="local" and r[0].get("dst")=="default" and r[0].get("dev")=="lo" and r[0].get("scope")=="host"))' "$routes"; then
     echo "Routing table $TABLE already occupied: $routes" >&2; return 1
   fi
