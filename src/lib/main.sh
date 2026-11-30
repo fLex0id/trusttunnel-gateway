@@ -236,7 +236,7 @@ main() {
     watchdog) [[ $(role) == gateway ]] && watchdog; return 0 ;;
     guard) [[ $(role) == gateway ]] && gw_guard; return ;;
   esac
-  if [[ ${TT_INHERITED_LOCK:-0} == 1 && ( $cmd == apply || $cmd == update ) ]]; then
+  if [[ ( $cmd == apply || ( $cmd == update && ${TT_INHERITED_LOCK:-0} == 1 ) ) && /proc/self/fd/9 -ef /run/tt.lock ]]; then
     flock -n 9 || die "Не удалось унаследовать блокировку tt"
     unset TT_INHERITED_LOCK
   else

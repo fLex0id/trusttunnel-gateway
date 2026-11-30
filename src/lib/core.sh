@@ -192,6 +192,14 @@ bin_version() { cat "${1}/VERSION" 2>/dev/null || echo "?"; }
 # ── применение конфигурации: собрать → сравнить → подменить → перезапустить → проверить → откатить ──
 # Роль печатает манифест строк «файл|путь|режим|владелец|действие», где действие:
 #   daemon — перечитать юниты; restart:юнит; reload:юнит; nginx — проверка + reload; wg — синхронизация wg0
+# Минимальные образы Rocky могут не содержать cmp (diffutils).
+files_equal() {
+  local a b
+  [[ -f $1 && -f $2 ]] || return 1
+  if command -v cmp >/dev/null 2>&1; then cmp -s "$1" "$2"; return $?; fi
+  a=$(sha256sum "$1") && b=$(sha256sum "$2") || return 1
+  [[ ${a%% *} == "${b%% *}" ]]
+}
 APPLY_CHANGED=0
 apply_manifest() { # каталог-сборки манифест функция-проверки
   local stage=$1 manifest=$2 health=$3 bk line f dst mode own act i=0 rc=0 done_count=0 activated=0 rollback_rc=0
@@ -199,7 +207,7 @@ apply_manifest() { # каталог-сборки манифест функция
   while IFS='|' read -r f dst mode own act; do
     [[ -n $f ]] || continue
     [[ -f $stage/$f && -n $dst ]] || { warn "Не найден файл сборки: $f"; return 1; }
-    cmp -s "$stage/$f" "$dst" 2>/dev/null && continue
+    files_equal "$stage/$f" "$dst" && continue
     changed+=("$f|$dst|$mode|$own|$act")
   done <<<"$manifest"
   APPLY_CHANGED=${#changed[@]}

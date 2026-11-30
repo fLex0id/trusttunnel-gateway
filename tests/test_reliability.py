@@ -80,6 +80,18 @@ cp "$ROOT/stage/b" "$ROOT/dst/b"
 [[ ! -e $LOG ]]
 """)
 
+    def test_equal_without_cmp(self):
+        self.shell("""
+command() {
+  if [[ $1 == -v && $2 == cmp ]]; then return 1; fi
+  builtin command "$@"
+}
+cp "$ROOT/stage/a" "$ROOT/dst/a"
+files_equal "$ROOT/stage/a" "$ROOT/dst/a" &&
+! files_equal "$ROOT/stage/b" "$ROOT/dst/a" &&
+! files_equal "$ROOT/stage/b" "$ROOT/dst/b"
+""")
+
     def test_verify_script(self):
         self.shell("""
 cd "$ROOT" || exit 1

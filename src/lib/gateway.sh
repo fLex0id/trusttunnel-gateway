@@ -339,7 +339,7 @@ ru_download() { # через туннель; новый список замет�
     dst=$RULES_DIR/$tag.srs; tmp=$(mktemp "$RULES_DIR/.dl.XXXXXX")
     if ru_fetch "$url" "$tmp"; then
       new=$(stat -c %s "$tmp"); old=$(stat -c %s "$dst" 2>/dev/null || echo 0)
-      if cmp -s "$tmp" "$dst"; then rm -f "$tmp"; continue; fi
+      if files_equal "$tmp" "$dst"; then rm -f "$tmp"; continue; fi
       if (( old > 0 && new * 2 < old )); then
         rm -f "$tmp"; warn "Список $tag уменьшился больше чем вдвое ($old → $new байт) — оставлен прежний"; continue
       fi
