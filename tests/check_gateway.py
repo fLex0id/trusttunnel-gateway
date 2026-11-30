@@ -82,7 +82,7 @@ def ns(name, *args):
     return ["ip", "netns", "exec", name, *args]
 
 
-def setup_network(directory):
+def setup_network(directory, transport="wireguard"):
     for name in (CLIENT_NS, ORIGIN_NS):
         run("ip", "netns", "add", name)
         run(*ns(name, "ip", "link", "set", "lo", "up"))
@@ -98,6 +98,15 @@ def setup_network(directory):
         run(*ns(space, "ip", "link", "set", remote, "up"))
     # TrustTunnel monitors default-route availability; this route stays isolated.
     run("ip", "route", "add", "default", "via", ORIGIN, "dev", "tte0")
+    if transport == "openvpn":
+        run("ip", "-6", "address", "add", "2001:db8:1::1/64", "dev", "ttc0", "nodad")
+        run(*ns(CLIENT_NS, "ip", "-6", "address", "add", "2001:db8:1::2/64", "dev", "ttc1", "nodad"))
+        run(*ns(CLIENT_NS, "ip", "-6", "route", "add", "default", "via", "2001:db8:1::1"))
+        run("ip", "-6", "address", "add", "2001:db8:2::1/64", "dev", "tte0", "nodad")
+        run(*ns(ORIGIN_NS, "ip", "-6", "address", "add", "2001:db8:2::2/64", "dev", "tte1", "nodad"))
+        run(*ns(CLIENT_NS, "ip", "route", "add", "default", "via", "198.51.100.1"))
+        run("sysctl", "-qw", "net.ipv4.ip_forward=0", "net.ipv6.conf.all.forwarding=0")
+        return
     keys = []
     for name in ("gw", "client"):
         path = directory / (name + ".key")
@@ -143,17 +152,17 @@ def client_curl(url):
                           capture_output=True, timeout=12)
 
 
-def check_dns():
+def check_dns(dns_server="10.11.42.1"):
     for name, expected in (("foreign.test", "203.0.113.8"), ("direct.test", "203.0.113.9"),
                            ("blocked.test", "203.0.113.8")):
         for proto in ([], ["+tcp"]):
-            result = subprocess.check_output(ns(CLIENT_NS, "dig", "@10.11.42.1", name, "A", "+short",
+            result = subprocess.check_output(ns(CLIENT_NS, "dig", "@" + dns_server, name, "A", "+short",
                                                 "+time=4", "+tries=1", *proto), text=True, timeout=10)
             assert result.strip() == expected, (name, proto, result, expected)
         print("DNS", name, expected, "(UDP and TCP)", flush=True)
 
 
-def main(bins):
+def main(bins, transport="wireguard"):
     endpoint = str(bins / "trusttunnel_endpoint")
     sb = str(bins / "sing-box")
     user = pwd.getpwnam("ttclient")
@@ -166,7 +175,7 @@ def main(bins):
         # All network interfaces and policy rules are local to the outer namespace.
         for space in (ORIGIN_NS, CLIENT_NS):
             stack.callback(subprocess.run, ["ip", "netns", "del", space], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        setup_network(d)
+        setup_network(d, transport)
         etc = d / "etc"
         etc.mkdir()
         tt.ETC = str(etc)
@@ -222,6 +231,9 @@ def main(bins):
         (d / "config.json").write_text(json.dumps(cfg))
         run(sb, "check", "-c", str(d / "config.json"))
         setup_gateway_rules(d)
+        if transport == "openvpn":
+            from check_openvpn import setup_openvpn
+            setup_openvpn(d, stack)
         origin = stack.enter_context(process(ns(ORIGIN_NS, sys.executable, __file__, "--origin", pem, key), d / "origin.log"))
         for _ in range(50):
             try:
@@ -249,14 +261,19 @@ def main(bins):
             time.sleep(.4)
         else:
             raise RuntimeError("WireGuard/TPROXY path failed: " + result.stderr.decode(errors="replace"))
-        print("WireGuard -> TPROXY -> sing-box -> TrustTunnel: OK", flush=True)
-        check_dns()
+        print(transport + " -> TPROXY -> sing-box -> TrustTunnel: OK", flush=True)
+        check_dns("10.11.43.1" if transport == "openvpn" else "10.11.42.1")
         assert client_curl("http://198.51.100.1:14205/").returncode != 0
         print("External TPROXY port denied", flush=True)
         stop(server)
         assert client_curl("http://" + ORIGIN + ":18081/").returncode != 0, "fallback leak"
         # Deliberately test the independent kernel fail-closed layer.
-        run("nft", "delete", "table", "ip", "tt_tproxy")
+        if transport == "openvpn":
+            run("nft", "delete", "table", "ip", "tt_ovpn")
+            run("nft", "delete", "table", "inet", "tt_ovpn_filter")
+            run("nft", "list", "table", "ip", "tt_tproxy")
+        else:
+            run("nft", "delete", "table", "ip", "tt_tproxy")
         assert client_curl("http://" + ORIGIN + ":18081/").returncode != 0, "forwarding leak"
         print("Endpoint stopped and TPROXY removed: no direct forwarding", flush=True)
 

@@ -1,0 +1,105 @@
+name: OpenVPN TCP mod
+on:
+  pull_request:
+    paths:
+      - 'extras/**'
+      - 'tests/check_openvpn.py'
+      - 'tests/check_gateway.py'
+      - 'tests/test_ovpn_update.sh'
+      - 'tests/check_ovpn_install.sh'
+      - '.github/workflows/ovpn.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'extras/**'
+      - 'tests/check_openvpn.py'
+      - 'tests/check_gateway.py'
+      - 'tests/test_ovpn_update.sh'
+      - 'tests/check_ovpn_install.sh'
+      - '.github/workflows/ovpn.yml'
+permissions:
+  contents: read
+jobs:
+  syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          bash -n extras/tt-ovpn.sh
+          shellcheck -S warning extras/tt-ovpn.sh
+          test "$(cat extras/OVPN_VERSION)" = "$(bash extras/tt-ovpn.sh --version)"
+          bash tests/test_ovpn_update.sh
+  openvpn:
+    name: OpenVPN TCP + TrustTunnel (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Официальные бинарники и проверка GPG
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/tt-bins/server" "$RUNNER_TEMP/tt-bins/client"
+          curl -q -fsSL --retry 3 --proto '=https' --proto-redir '=https' --max-time 180 -o "$RUNNER_TEMP/tt-bins/server.tar.gz" https://github.com/TrustTunnel/TrustTunnel/releases/download/v1.3.1/trusttunnel-v1.3.1-linux-x86_64.tar.gz
+          curl -q -fsSL --retry 3 --proto '=https' --proto-redir '=https' --max-time 180 -o "$RUNNER_TEMP/tt-bins/client.tar.gz" https://github.com/TrustTunnel/TrustTunnelClient/releases/download/v1.3.0/trusttunnel_client-v1.3.0-linux-x86_64.tar.gz
+          cd "$RUNNER_TEMP/tt-bins"
+          echo '29fd330eafab37eb8ab668dcbd57aa8f99b46e26b268e5dc9b416a483fadca97  server.tar.gz' | sha256sum -c
+          echo '99e764bb2c080f7a60c441b51ad75fa7ec00e6c8a80afe36030af37201ba32f7  client.tar.gz' | sha256sum -c
+          tar -xzf server.tar.gz -C server
+          tar -xzf client.tar.gz -C client
+          export GNUPGHOME="$(mktemp -d)"
+          chmod 700 "$GNUPGHOME"
+          gpg --batch --import "$GITHUB_WORKSPACE/src/keys/adguard-trusttunnel.asc"
+          gpg --batch --with-colons --fingerprint | grep -q '28645AC9776EC4C00BCE2AFC0FE641E7235E2EC6'
+          for binary in trusttunnel_endpoint trusttunnel_client; do
+            path="$(find . -type f -name "$binary" -print -quit)"
+            test -n "$path"
+            gpg --batch --verify "$path.sig" "$path"
+            install -m 755 "$path" "$RUNNER_TEMP/tt-bins/$binary"
+          done
+          rm -rf "$GNUPGHOME"
+      - name: Полный путь OpenVPN TCP / TPROXY / sing-box / TrustTunnel и DNS
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends openvpn nftables iproute2 dnsutils
+          sudo modprobe tun || true
+          test -c /dev/net/tun
+          id ttclient >/dev/null 2>&1 || sudo useradd -r -M -s /usr/sbin/nologin ttclient
+          id ttovpn >/dev/null 2>&1 || sudo useradd -r -M -U -s /usr/sbin/nologin ttovpn
+          python3 build.py
+          curl -q -fsSL --retry 3 --max-time 180 -o "$RUNNER_TEMP/tt-bins/sb.tgz" https://github.com/SagerNet/sing-box/releases/download/v1.14.6/sing-box-1.14.6-linux-amd64.tar.gz
+          cd "$RUNNER_TEMP/tt-bins"
+          echo '273e16c1c7881bee94d71e2e38f5bbb5e14971995fd8dd4e145394bf6d23311b  sb.tgz' | sha256sum -c
+          tar -xzf sb.tgz
+          install -m 755 sing-box-1.14.6-linux-amd64/sing-box sing-box
+          cd "$GITHUB_WORKSPACE"
+          sudo unshare -n -m --propagation private bash -c 'set -e; ip link set lo up; python3 tests/check_openvpn.py "$1"' check "$RUNNER_TEMP/tt-bins"
+      - name: Реальная установка systemd и управление клиентами
+        run: sudo env GITHUB_ACTIONS=true bash tests/check_ovpn_install.sh
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [syntax, openvpn]
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Publish independent prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(cat extras/OVPN_VERSION)"
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$version" = "$(bash extras/tt-ovpn.sh --version)"
+          tag="ovpn-v$version"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Already published $tag"
+            exit 0
+          fi
+          cd extras
+          sha256sum tt-ovpn.sh >tt-ovpn.sh.sha256
+          gh release create "$tag" tt-ovpn.sh tt-ovpn.sh.sha256 --target "$GITHUB_SHA" --title "OpenVPN TCP mod $version" --prerelease --latest=false --notes "Independent OpenVPN TCP ingress for TrustTunnel Gateway; existing tt.sh and WireGuard unchanged."
