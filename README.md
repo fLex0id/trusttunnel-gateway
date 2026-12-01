@@ -96,10 +96,12 @@ MIT. TrustTunnel, sing-box и WireGuard распространяются под 
 
 ### Полная редакция Hysteria2 + TrustTunnel (hyt)
 
-[Установка двух серверов одним hyt.sh](hyt/README.md). UDP/4433, выбор Salamander, QR, оригинальная политика DNS/SRS. Отдельный prerelease; существующий tt не заменяется.
+[Установка двух серверов одним hyt.sh](hyt/README.md). HYT 1.1.0: UDP/4433, выбор Salamander, опциональный port hopping, QR, оригинальная политика DNS/SRS. Локальные изменения могут применяться при недоступном TrustTunnel. Порт 443 внутреннего сервера зарезервирован для Teleport. Отдельный prerelease; существующий tt не заменяется.
 
 ```bash
-curl -fLO https://github.com/fLex0id/trusttunnel-gateway/releases/download/hyt-v1.0.0/hyt.sh
-curl -fLO https://github.com/fLex0id/trusttunnel-gateway/releases/download/hyt-v1.0.0/hyt.sh.sha256
+curl -fLO https://github.com/fLex0id/trusttunnel-gateway/releases/download/hyt-v1.1.0/hyt.sh
+curl -fLO https://github.com/fLex0id/trusttunnel-gateway/releases/download/hyt-v1.1.0/hyt.sh.sha256
 sha256sum -c hyt.sh.sha256 && bash hyt.sh install
 ```
+
+Для существующей установки HYT: `hyt update`. Port hopping по умолчанию выключен; настройки и ограничения описаны в [документации HYT](hyt/README.md).

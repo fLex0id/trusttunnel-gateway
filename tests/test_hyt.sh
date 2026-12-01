@@ -77,10 +77,18 @@ hy_guard
 if grep -q redirect "$d/nft"; then exit 1; fi
 grep -Fx 'delete table ip hyt_hop' "$d/nft"
 CFG[HY_HOP]=20000-30000
+# A foreign UDP listener must prevent the rule from being installed.
+if hy_guard; then echo "Foreign UDP listener accepted"; exit 1; fi
+ss(){ printf 'UNCONN 0 0 %s 0.0.0.0:*\n' 0.0.0.0:4433 127.0.0.1:20001; }
 hy_guard
 grep -F 'udp dport 20000-30000 counter redirect to :4433' "$d/nft"
-CFG[HY_HOP]='20000-30000 accept'
-if hy_guard; then exit 1; fi
+for r in '20000-30000 accept' 40000-50000 20000-20000 0100-2000 20000-70000; do
+  CFG[HY_HOP]=$r
+  if hy_guard; then echo "Invalid range accepted at apply: $r"; exit 1; fi
+done
+CFG[HY_HOP]=20000-30000
+CFG[HY_PORT]=0443
+if hy_guard; then echo "Reserved port accepted at apply"; exit 1; fi
 unset -f id nft
 echo "Port hopping validation and rules: OK"
 # A dead tunnel must not roll back local changes, but still rejects changes that depend on it.

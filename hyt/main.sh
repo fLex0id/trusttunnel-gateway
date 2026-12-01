@@ -140,7 +140,10 @@ PY
 ) || return 1
   hop=$(cf HY_HOP); port=$(cf HY_PORT 4433)
   if [[ -n $hop ]]; then
-    [[ $hop =~ ^[0-9]{4,5}-[0-9]{4,5}$ && $port =~ ^[0-9]{1,5}$ ]] || return 1
+    # Revalidate on every apply and service restart, not only in the interactive command.
+    hy_valid_port "$port" || { err "Недопустимый порт Hysteria2"; return 1; }
+    port=$((10#$port))
+    hy_hop_check "$hop" "$port" || return 1
     table="table ip hyt_hop {
   chain prerouting {
     type nat hook prerouting priority dstnat; policy accept;

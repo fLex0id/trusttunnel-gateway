@@ -32,7 +32,7 @@ def hy_mode(c):
 def hy_hop(c):
     v = c.get("HY_HOP", "")
     if v:
-        m = re.fullmatch(r"([0-9]{4,5})-([0-9]{4,5})", v)
+        m = re.fullmatch(r"([1-9][0-9]{3,4})-([1-9][0-9]{3,4})", v)
         if not m or not 1024 <= int(m.group(1)) < int(m.group(2)) <= 65535:
             die("некорректный диапазон port hopping")
     return v
