@@ -110,3 +110,80 @@ def build_singbox(c):
     rules[idx]["ip_cidr"] = sorted(set(rules[idx]["ip_cidr"]+local+["224.0.0.0/4","240.0.0.0/4"]))
     rules.insert(idx,{"ip_version":6,"action":"reject"})
     return cfg
+
+
+def hy_decode_deeplink(uri):
+    """TrustTunnel DEEP_LINK.md v2; static endpoints only, no subscription fetch."""
+    import ssl
+    def varint(buf, pos):
+        if pos >= len(buf): raise ValueError()
+        size = 1 << (buf[pos] >> 6)
+        if pos + size > len(buf): raise ValueError()
+        return int.from_bytes(buf[pos:pos+size], "big") & ((1 << (size*8-2))-1), pos+size
+    def chain(raw):
+        result = []
+        while raw:
+            if len(raw)<2 or raw[0]!=48: raise ValueError()
+            n=raw[1]
+            if n<128: header=2
+            else:
+                size=n&127
+                if not 1<=size<=4 or len(raw)<2+size: raise ValueError()
+                header=2+size
+                n=int.from_bytes(raw[2:header],"big")
+            if n==0 or header+n>len(raw): raise ValueError()
+            result.append(ssl.DER_cert_to_PEM_cert(raw[:header+n]))
+            raw=raw[header+n:]
+        if not result: raise ValueError()
+        return "".join(result)
+    try:
+        payload=uri[6:] if uri.startswith("tt://?") else uri[5:]
+        if not re.fullmatch(r"[A-Za-z0-9_-]+={0,2}",payload): raise ValueError()
+        buf=base64.b64decode(payload+"="*(-len(payload)%4),altchars=b"-_",validate=True)
+        if not buf or len(buf)>49152: raise ValueError()
+        ep={"addresses":[],"upstream_protocol":"http2"}
+        pos=0
+        version=0
+        subscription=False
+        strings={1:"hostname",3:"custom_sni",5:"username",6:"password",11:"client_random",15:"client_random_auth_key"}
+        profiles=("chrome","chrome_canary","safari","firefox","okhttp","openssl","boringssl")
+        while pos<len(buf):
+            tag,pos=varint(buf,pos)
+            length,pos=varint(buf,pos)
+            if pos+length>len(buf): raise ValueError()
+            raw=buf[pos:pos+length]
+            pos+=length
+            if tag==0:
+                version,end=varint(raw,0)
+                if end!=len(raw): raise ValueError()
+            elif tag==2: ep["addresses"].append(raw.decode("utf-8"))
+            elif tag in strings: ep[strings[tag]]=raw.decode("utf-8")
+            elif tag in (4,7,10):
+                if raw not in (b"\x00",b"\x01"): raise ValueError()
+                if tag!=4: ep[{7:"skip_verification",10:"anti_dpi"}[tag]]=raw==b"\x01"
+            elif tag==8: ep["certificate"]=chain(raw)
+            elif tag==9:
+                if raw not in (b"\x01",b"\x02"): raise ValueError()
+                ep["upstream_protocol"]="http2" if raw==b"\x01" else "http3"
+            elif tag==13:
+                # The gateway has an independent DNS policy; validate but do not import app DNS.
+                p=0
+                while p<len(raw):
+                    n,p=varint(raw,p)
+                    if p+n>len(raw): raise ValueError()
+                    raw[p:p+n].decode("utf-8")
+                    p+=n
+            elif tag==14:
+                if not raw.decode("utf-8").startswith("https://"): raise ValueError()
+                subscription=True
+            elif tag==16:
+                if len(raw)!=1 or raw[0]>=len(profiles): raise ValueError()
+                ep["tls_profile"]=profiles[raw[0]]
+        if version>2: die("неподдерживаемая версия tt://")
+        if not all(ep.get(k) for k in ("hostname","addresses","username","password")):
+            if subscription: die("ссылки только с подпиской не поддерживаются; экспортируйте статический endpoint")
+            raise ValueError()
+        if subscription: print("Примечание: импортируются статические параметры; подписка не обновляется.",file=sys.stderr)
+        return ep
+    except (ValueError,TypeError,UnicodeError,IndexError):
+        die("некорректная ссылка tt://; скопируйте её целиком")
