@@ -25,7 +25,13 @@ source <(sed '$d' dist/hyt.sh)
 ETC="$1"; CONF=$ETC/tt.conf; LIB=$ETC/lib; PY=$LIB/tt.py; LOG=$ETC/log
 export TT_ETC=$ETC NO_COLOR=1
 py_install || exit 1
-if [[ $2 == import ]]; then hy_import || exit 1; else hy_welcome; fi
+case $2 in
+  import) hy_import || exit 1 ;;
+  welcome) hy_welcome ;;
+  numeric) selected=; choose selected "Число" 1 "1|One|" "2|Two|" "3|Three|" "4|Four|" "5|Five|" "6|Six|" "7|Seven|" "8|Eight|"; [[ $selected == 8 ]] || exit 1
+    selected=; pick_from selected "Выбор элемента" one two three four five six seven eight || exit 1
+    [[ $selected == eight ]] || exit 1 ;;
+esac
 printf '\n__DONE__\n'
 '''
     p=subprocess.Popen(["bash","-c",setup,"ui",str(directory),mode],cwd=ROOT,
@@ -74,4 +80,5 @@ if __name__=="__main__":
         ep=json.loads((path/"endpoint.json").read_text())
         assert ep["username"]=="manual" and ep["addresses"]==["vpn.example.test:8443"]
         session(path,[("Порядок установки".encode(),None)],mode="welcome")
+        session(path,[("Выбор".encode(),b"99999999999999999999\n"),("Выбор".encode(),b"08\n"),("Выбор элемента".encode(),b"08\n")],mode="numeric")
     print("Interactive retry, >4095-byte native URI, Enter/manual fallback, welcome: OK")

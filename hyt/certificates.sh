@@ -97,7 +97,7 @@ hy_cert_cmd() {
   if [[ $(role) == server ]]; then
     case $action in
       status) openssl x509 -in "$(cert_dir)/fullchain.pem" -noout -subject -issuer -dates ;;
-      renew) [[ $(cf CERT_CLIENT) != self ]] && cert_renew_check ;;
+      renew) if [[ $(cf CERT_CLIENT) == self ]]; then note "Тестовый самоподписанный сертификат не продлевается"; return 0; fi; cert_renew_check ;;
       *) note "На зарубежном сервере источник выбирается при установке (hyt install server)"; return 1 ;;
     esac
     return
@@ -106,7 +106,7 @@ hy_cert_cmd() {
   case $action in
     status) kv "Источник" "$(cf HY_CERT_MODE external)"
       [[ $(cf HY_CERT_MODE) != teleport ]] || kv "ACME-кэш" "$(cf HY_TP_SOURCE)"
-      openssl x509 -in "$(cf HY_CERT)" -noout -subject -issuer -dates
+      openssl x509 -in "$(cf HY_CERT)" -noout -subject -issuer -dates || return 1
       systemctl list-timers hyt-cert.timer --no-pager ;;
     select) systemctl is-active --quiet sing-box || { err "Шлюз не запущен — продолжите hyt install gateway"; return 1; }
       hy_cert_select "$(cf HY_HOST)" || return 1

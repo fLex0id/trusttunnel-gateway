@@ -46,6 +46,10 @@ def main():
         ("changes become active after tt ru update", "changes become active after hyt ru update", 1)])
     py = replace_once(py, '        ep = {k: v for k, v in ep.items() if k in EP_KEYS}', '        if not isinstance(ep, dict): die("некорректные параметры сервера")\n        ep = {k: v for k, v in ep.items() if k in EP_KEYS}')
     ui = read("src/lib/ui.sh")
+    # Keep TT unchanged: correct HYT's interactive and noninteractive numeric/default handling.
+    ui = replace_once(ui, 'if [[ -n $_ud ]] && [[ -z $_ure || $_ud =~ $_ure ]]; then', 'if [[ -n $_ud ]] && [[ -z $_ure || $_ud =~ $_ure ]] && { [[ -z $_uf ]] || "$_uf" "$_ud"; }; then')
+    ui = replace_once(ui, 'if [[ $_ua =~ ^[0-9]+$ ]] && (( _ua >= 1 && _ua <= ${#_ukeys[@]} )); then', 'if [[ $_ua =~ ^[0-9]{1,6}$ ]] && (( 10#$_ua >= 1 && 10#$_ua <= ${#_ukeys[@]} )); then\n      _ua=$((10#$_ua))')
+    ui = replace_once(ui, 'if [[ $_pa =~ ^[0-9]+$ ]] && (( _pa >= 1 && _pa <= $# )); then _pa=${!_pa}; fi', 'if [[ $_pa =~ ^[0-9]{1,6}$ ]] && (( 10#$_pa >= 1 && 10#$_pa <= $# )); then _pa=$((10#$_pa)); _pa=${!_pa}; fi')
     core = read("src/lib/core.sh").replace("BIN=/usr/local/sbin/tt\n", "BIN=/usr/local/sbin/hyt\n")
     # Firewall and update ownership is handled by the edition-specific code.
     for name in ("fw_open","fw_close","self_update","verify_script"):

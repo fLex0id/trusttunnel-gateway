@@ -34,6 +34,7 @@ update-ca-certificates >/dev/null
 source <(sed '$d' dist/hyt.sh)
 conf_set EDITION hyt ROLE gateway HY_HOST hy-ci.test HY_PORT 4433 HY_MODE salamander HY_CERT "$d/cert.pem" HY_KEY "$d/key.pem" HY_CERT_MODE external PIN_MODE pin DOH quad9 RU_DIRECT 0 UDP_MODE tunnel
 py_install
+python3 tests/check_hyt_menu.py gateway incomplete
 printf '%s\n' '{"hostname":"vpn.test","addresses":["192.0.2.2:443"],"username":"ci","password":"ci","upstream_protocol":"http2"}' > /etc/tt/endpoint.json
 printf '%s\n' 192.0.2.2:443 > /etc/tt/endpoint.ip
 py hy init ci
@@ -44,6 +45,11 @@ systemctl is-active --quiet sing-box trusttunnel-client
 test -n "$(ss -H -lunp 'sport = :4433')"
 ! ss -H -lunp 'sport = :443' | grep -q sing-box
 systemd-analyze verify sing-box.service trusttunnel-client.service hyt-cert.timer
+python3 tests/check_hyt_menu.py gateway
+# A deliberately stopped gateway still presents the complete management menu.
+systemctl stop sing-box trusttunnel-client
+python3 tests/check_hyt_menu.py gateway stopped
+systemctl start trusttunnel-client sing-box
 hy_user_change add second >/dev/null
 py hy list | grep -Fx second
 hy_user_change del second

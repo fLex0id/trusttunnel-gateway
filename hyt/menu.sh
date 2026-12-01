@@ -1,7 +1,10 @@
 # shellcheck shell=bash
 hy_installed() {
-  case $(role) in server) [[ -s $TT_DIR/vpn.toml && -s /etc/systemd/system/trusttunnel.service ]] ;;
-    gateway) [[ -s $HY_CONFIG && -s /etc/systemd/system/sing-box.service ]] ;;
+  # Completion is a filesystem check, never a service-liveness check.
+  case $(role) in server) [[ -s $TT_DIR/vpn.toml && -s $TT_DIR/hosts.toml && -x $TT_DIR/trusttunnel_endpoint && -s /etc/systemd/system/trusttunnel.service ]] ;;
+    gateway) [[ -s $HY_CONFIG && -s $ETC/hy-users.json && -s $ETC/endpoint.json && -s $ETC/endpoint.ip &&
+                 -x $SB_BIN && -x $TTC_DIR/trusttunnel_client && -s /etc/systemd/system/sing-box.service &&
+                 -s /etc/systemd/system/trusttunnel-client.service ]] ;;
     *) return 1 ;;
   esac
 }
@@ -34,11 +37,20 @@ hy_speedtest() {
 hy_menu() {
   local c n value
   while :; do
-    conf_load; cls; banner "HYT" "$SELF_VERSION · $(role)"
+    conf_load
+    [[ $(cf EDITION) == hyt ]] || { warn "Конфигурация HYT больше недоступна"; return 1; }
+    case $(role) in server|gateway) ;; *) err "Некорректная роль HYT"; return 1 ;; esac
+    cls; banner "HYT" "$SELF_VERSION · $(role)"
     if ! hy_installed; then
-      note "Установка не завершена. Продолжить: hyt install $(role)"
-      mi 1 "Продолжить установку"; mi 2 "Обновить скрипт"; mi 0 "Выход"; mpick c
-      case $c in 1) "$BIN" install "$(role)" ;; 2) "$BIN" update; return ;; 0|q|"") return ;; esac
+      note "Установка не завершена или отсутствуют компоненты. Автоматической переустановки нет."
+      mi 1 "Продолжить установку"; mi 2 "Обновить скрипт"; mi 3 "Журнал"; mi 0 "Выход"; mpick c
+      case $c in
+        1) "$BIN" install "$(role)" ;;
+        2) if "$BIN" update; then exec "$BIN" menu; fi ;;
+        3) "$BIN" logs ;;
+        0|q|Q|"") return ;;
+        *) warn "Неизвестный пункт" ;;
+      esac
       pause; continue
     fi
     if [[ $(role) == gateway ]]; then
@@ -54,16 +66,16 @@ hy_menu() {
       case $c in
         1) "$BIN" list ;;
         2|3|4) n=; ask n "Имя клиента" "" "$NAME_RE" "Некорректное имя"
-          case $c in 2) "$BIN" add "$n" ;; 3) "$BIN" show "$n"; "$BIN" qr "$n" ;; 4) yesno "Удалить $n?" n && "$BIN" del "$n" ;; esac ;;
+          case $c in 2) "$BIN" add "$n" ;; 3) "$BIN" show "$n" && "$BIN" qr "$n" ;; 4) yesno "Удалить $n?" n && "$BIN" del "$n" ;; esac ;;
         5) "$BIN" status ;; 6) "$BIN" endpoint ;; 7) "$BIN" repin ;;
         8) value=; choose value "Обфускация" "$(cf HY_MODE)" "salamander|Salamander|" "none|Без обфускации|"; "$BIN" obfs "$value" ;;
         9) value=; ask value "Диапазон или off" "$(cf HY_HOP off)" "" "$(hy_hop_help)" v_hop; "$BIN" hop "$value" ;;
         10) "$BIN" dns remote ;; 11) "$BIN" dns direct ;;
         12) hy_ru_menu ;; 13) hy_cert_menu ;;
-        14) "$BIN" update; return ;; 15) "$BIN" components ;; 16) "$BIN" logs ;; 17) "$BIN" speedtest ;;
+        14) if "$BIN" update; then exec "$BIN" menu; fi ;; 15) "$BIN" components ;; 16) "$BIN" logs ;; 17) "$BIN" speedtest ;;
         18) yesno "Остановить шлюз?" n && "$BIN" disable ;; 19) "$BIN" enable ;; 20) "$BIN" apply ;;
         21) "$BIN" doctor ;; 22) "$BIN" notify ;;
-        0|q|"") return ;; *) warn "Неизвестный пункт" ;;
+        0|q|Q|"") return ;; *) warn "Неизвестный пункт" ;;
       esac
     else
       kv "TrustTunnel" "$(dot_state trusttunnel) · $(srv_domain)"
@@ -76,8 +88,8 @@ hy_menu() {
         2|3|4|5|6) n=; ask n "Имя пользователя" "" "$NAME_RE" "Некорректное имя"
           case $c in 2) "$BIN" add "$n" ;; 3) "$BIN" link "$n" ;; 4) "$BIN" key "$n" ;; 5) yesno "Сменить пароль $n?" n && "$BIN" passwd "$n" ;; 6) yesno "Удалить $n?" n && "$BIN" del "$n" ;; esac ;;
         7) "$BIN" status ;; 8) "$BIN" dns ;; 9) hy_cert_menu ;;
-        10) "$BIN" update; return ;; 11) "$BIN" components ;; 12) "$BIN" logs ;; 13) "$BIN" speedtest ;; 14) "$BIN" apply ;; 15) "$BIN" settings ;; 16) "$BIN" doctor ;;
-        0|q|"") return ;; *) warn "Неизвестный пункт" ;;
+        10) if "$BIN" update; then exec "$BIN" menu; fi ;; 11) "$BIN" components ;; 12) "$BIN" logs ;; 13) "$BIN" speedtest ;; 14) "$BIN" apply ;; 15) "$BIN" settings ;; 16) "$BIN" doctor ;;
+        0|q|Q|"") return ;; *) warn "Неизвестный пункт" ;;
       esac
     fi
     pause
@@ -93,8 +105,10 @@ hy_ru_menu() {
       5|6|7) d=; ask d "Домен" "" "" ""; case $c in 5) "$BIN" ru add-direct "$d" ;; 6) "$BIN" ru add-proxy "$d" ;; 7) "$BIN" ru del "$d" ;; esac ;;
       8) "$BIN" ru exceptions ;;
       9) d=; choose d "UDP" "$(cf UDP_MODE tunnel)" "auto|Проверить|" "tunnel|Туннель|" "block|Блокировать|"; "$BIN" udp "$d" ;;
-      10|11) d=; choose d "Режим" 0 "0|Выключить|" "1|Включить|"; if [[ $c == 10 ]]; then "$BIN" ru suffix "$d"; else "$BIN" ru geoip "$d"; fi ;;
-      0|q|"") return ;; *) warn "Неизвестный пункт" ;;
+      10|11) d=; local default
+        if [[ $c == 10 ]]; then default=$(cf RU_SUFFIX 1); else default=$(cf RU_GEOIP 0); fi
+        choose d "Режим" "$default" "0|Выключить|" "1|Включить|"; if [[ $c == 10 ]]; then "$BIN" ru suffix "$d"; else "$BIN" ru geoip "$d"; fi ;;
+      0|q|Q|"") return ;; *) warn "Неизвестный пункт" ;;
     esac
     pause
   done
@@ -102,10 +116,10 @@ hy_ru_menu() {
 hy_cert_menu() {
   local c
   while :; do
-    banner "Сертификаты" ""; mi 1 "Состояние"
+    conf_load; banner "Сертификаты" "$(cf HY_CERT_MODE)"; mi 1 "Состояние"
     [[ $(role) != gateway ]] || mi 2 "Выбрать источник" "Teleport / PEM / Certbot"
     mi 3 "Проверить / синхронизировать"; mi 0 "Назад"; mpick c
-    case $c in 1) "$BIN" cert status ;; 2) [[ $(role) != gateway ]] || "$BIN" cert select ;; 3) "$BIN" cert renew ;; 0|q|"") return ;; esac
+    case $c in 1) "$BIN" cert status ;; 2) [[ $(role) != gateway ]] || "$BIN" cert select ;; 3) "$BIN" cert renew ;; 0|q|Q|"") return ;; esac
     pause
   done
 }
