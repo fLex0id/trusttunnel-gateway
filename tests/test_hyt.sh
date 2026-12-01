@@ -117,3 +117,32 @@ links=$(hy_links phone 2>/dev/null)
 grep -q '@gw\.example\.test:4433/?.*mport=20000-30000' <<<"$links"
 grep -q '@gw\.example\.test:20000-30000/?' <<<"$links"
 echo "Client links: OK"
+
+# Native deeplink static fixture (no production secrets), long varints, retries through parser.
+fixture=$(python3 - <<'PY'
+import base64
+def v(n): return bytes([n]) if n<64 else (n|0x4000).to_bytes(2,"big")
+def t(tag,b): return v(tag)+v(len(b))+b
+parts=[(0,b"\x02"),(1,b"vpn.example.test"),(2,b"192.0.2.1:443"),(2,b"192.0.2.2:443"),(5,b"fixture"),(6,b"x"*150),(9,b"\x02"),(16,b"\x03"),(45,b"unknown")]
+print("tt://?"+base64.urlsafe_b64encode(b"".join(t(k,b) for k,b in parts)).decode().rstrip("="))
+PY
+)
+TT_KEY="$fixture" hy_import
+python3 - "$d/endpoint.json" <<'PY'
+import json,sys
+e=json.load(open(sys.argv[1]))
+assert e["username"]=="fixture" and e["password"]=="x"*150
+assert e["addresses"]==["192.0.2.1:443","192.0.2.2:443"]
+assert e["upstream_protocol"]=="http3" and e["tls_profile"]=="firefox"
+assert not e["has_ipv6"]
+PY
+cp "$d/endpoint.json" "$d/endpoint.before"
+if TT_KEY=tt://?garbage hy_import; then exit 1; fi
+cmp "$d/endpoint.json" "$d/endpoint.before"
+TT_HOST=vpn.example.test:8443 TT_USER=manual TT_PASS=fixture-secret TT_PROTO=http2 hy_import
+python3 - "$d/endpoint.json" <<'PY'
+import json,sys
+e=json.load(open(sys.argv[1]))
+assert e["username"]=="manual" and e["addresses"]==["vpn.example.test:8443"]
+PY
+echo "Native tt://, malformed-link rollback, manual endpoint: OK"
