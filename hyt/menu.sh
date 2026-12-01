@@ -49,7 +49,7 @@ hy_menu() {
       mi 8 "Обфускация" "$(cf HY_MODE)"; mi 9 "Port hopping" "$(cf HY_HOP off)"
       mi 10 "DNS через туннель"; mi 11 "DNS напрямую"; mi 12 "Маршрутизация и списки"
       mi 13 "Сертификаты" "$(cf HY_CERT_MODE external)"
-      mhead "Обслуживание"; mi 14 "Обновить HYT"; mi 15 "Обновить компоненты"; mi 16 "Журнал"; mi 17 "Тест скорости"; mi 18 "Остановить"; mi 19 "Запустить"; mi 20 "Применить"; mi 0 "Выход"
+      mhead "Обслуживание"; mi 14 "Обновить HYT"; mi 15 "Обновить компоненты"; mi 16 "Журнал"; mi 17 "Тест скорости"; mi 18 "Остановить"; mi 19 "Запустить"; mi 20 "Применить"; mi 21 "Диагностика"; mi 22 "Уведомления Telegram"; mi 0 "Выход"
       mpick c
       case $c in
         1) "$BIN" list ;;
@@ -62,20 +62,21 @@ hy_menu() {
         12) hy_ru_menu ;; 13) hy_cert_menu ;;
         14) "$BIN" update; return ;; 15) "$BIN" components ;; 16) "$BIN" logs ;; 17) "$BIN" speedtest ;;
         18) yesno "Остановить шлюз?" n && "$BIN" disable ;; 19) "$BIN" enable ;; 20) "$BIN" apply ;;
+        21) "$BIN" doctor ;; 22) "$BIN" notify ;;
         0|q|"") return ;; *) warn "Неизвестный пункт" ;;
       esac
     else
       kv "TrustTunnel" "$(dot_state trusttunnel) · $(srv_domain)"
       mhead "Пользователи"; mi 1 "Список"; mi 2 "Добавить"; mi 3 "Ссылка"; mi 4 "Ключ для шлюза"; mi 5 "Сменить пароль"; mi 6 "Удалить"
       mhead "Сервер"; mi 7 "Состояние"; mi 8 "DNS приложений"; mi 9 "Сертификаты"
-      mhead "Обслуживание"; mi 10 "Обновить HYT"; mi 11 "Обновить TrustTunnel"; mi 12 "Журнал"; mi 13 "Тест скорости"; mi 14 "Применить"; mi 0 "Выход"
+      mhead "Обслуживание"; mi 10 "Обновить HYT"; mi 11 "Обновить TrustTunnel"; mi 12 "Журнал"; mi 13 "Тест скорости"; mi 14 "Применить"; mi 15 "Настройки сервера"; mi 16 "Диагностика"; mi 0 "Выход"
       mpick c
       case $c in
         1) "$BIN" users ;;
         2|3|4|5|6) n=; ask n "Имя пользователя" "" "$NAME_RE" "Некорректное имя"
           case $c in 2) "$BIN" add "$n" ;; 3) "$BIN" link "$n" ;; 4) "$BIN" key "$n" ;; 5) yesno "Сменить пароль $n?" n && "$BIN" passwd "$n" ;; 6) yesno "Удалить $n?" n && "$BIN" del "$n" ;; esac ;;
         7) "$BIN" status ;; 8) "$BIN" dns ;; 9) hy_cert_menu ;;
-        10) "$BIN" update; return ;; 11) "$BIN" components ;; 12) "$BIN" logs ;; 13) "$BIN" speedtest ;; 14) "$BIN" apply ;;
+        10) "$BIN" update; return ;; 11) "$BIN" components ;; 12) "$BIN" logs ;; 13) "$BIN" speedtest ;; 14) "$BIN" apply ;; 15) "$BIN" settings ;; 16) "$BIN" doctor ;;
         0|q|"") return ;; *) warn "Неизвестный пункт" ;;
       esac
     fi
@@ -86,12 +87,13 @@ hy_ru_menu() {
   local c d
   while :; do
     conf_load; banner "Маршрутизация" ""; mi 1 "Состояние"; mi 2 "Включить"; mi 3 "Выключить"; mi 4 "Обновить списки"
-    mi 5 "Исключение direct"; mi 6 "Исключение proxy"; mi 7 "Удалить исключение"; mi 8 "Список исключений"; mi 9 "UDP: auto/tunnel/block"; mi 0 "Назад"; mpick c
+    mi 5 "Исключение direct"; mi 6 "Исключение proxy"; mi 7 "Удалить исключение"; mi 8 "Список исключений"; mi 9 "UDP: auto/tunnel/block"; mi 10 "Доменные суффиксы .ru/.su/.рф" "$(cf RU_SUFFIX 1)"; mi 11 "GeoIP при неизвестном домене" "$(cf RU_GEOIP 0)"; mi 0 "Назад"; mpick c
     case $c in
       1) "$BIN" ru status ;; 2) "$BIN" ru enable ;; 3) "$BIN" ru disable ;; 4) "$BIN" ru update ;;
       5|6|7) d=; ask d "Домен" "" "" ""; case $c in 5) "$BIN" ru add-direct "$d" ;; 6) "$BIN" ru add-proxy "$d" ;; 7) "$BIN" ru del "$d" ;; esac ;;
       8) "$BIN" ru exceptions ;;
       9) d=; choose d "UDP" "$(cf UDP_MODE tunnel)" "auto|Проверить|" "tunnel|Туннель|" "block|Блокировать|"; "$BIN" udp "$d" ;;
+      10|11) d=; choose d "Режим" 0 "0|Выключить|" "1|Включить|"; if [[ $c == 10 ]]; then "$BIN" ru suffix "$d"; else "$BIN" ru geoip "$d"; fi ;;
       0|q|"") return ;; *) warn "Неизвестный пункт" ;;
     esac
     pause
@@ -106,4 +108,17 @@ hy_cert_menu() {
     case $c in 1) "$BIN" cert status ;; 2) [[ $(role) != gateway ]] || "$BIN" cert select ;; 3) "$BIN" cert renew ;; 0|q|"") return ;; esac
     pause
   done
+}
+
+hy_diagnostics() {
+  section "Диагностика HYT" "$(sys_line)"
+  local u
+  if [[ $(role) == gateway ]]; then
+    for u in sing-box trusttunnel-client hyt-cert.timer tt-watchdog.timer tt-ru.timer; do kv "$u" "$(systemctl is-active "$u" 2>/dev/null || true)"; done
+    if "$SB_BIN" check -c "$HY_CONFIG" >/dev/null 2>&1; then ok "sing-box check"; else err "sing-box check"; fi
+    if hy_cert_check "$(cf HY_HOST)" "$(cf HY_CERT)" "$(cf HY_KEY)" >/dev/null 2>&1; then ok "TLS-сертификат"; else err "TLS-сертификат"; fi
+    for u in hyt_guard tt_guard; do if nft list table inet "$u" >/dev/null 2>&1; then ok "nft: $u"; else err "nft: $u"; fi; done
+    kv "Выход через туннель" "$(gw_exit_ip || echo недоступен)"
+  else srv_status; fi
+  note "Журнал: hyt logs. Не публикуйте ключи и необработанные журналы."
 }

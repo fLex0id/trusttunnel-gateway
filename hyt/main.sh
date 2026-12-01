@@ -495,8 +495,8 @@ self_update() {
   sum=$(sha256sum "$tmp/hyt.sh")
   if [[ ${sum%% *} != "$expected" || $(sed -n 's/^SELF_VERSION=//p' "$tmp/hyt.sh") != "$ver" ]] || ! bash -n "$tmp/hyt.sh"; then rm -rf "$tmp"; return 1; fi
   cp -a "$BIN" "$tmp/old" && install -m 755 "$tmp/hyt.sh" "$BIN.new" && mv -f "$BIN.new" "$BIN" || { rm -rf "$tmp"; return 1; }
-  if ! hy_installed; then
-    rm -rf "$tmp"; SELF_UPDATED=1; ok "Обновлено: $ver · продолжите hyt install"; return 0
+  if ! hy_installed || { [[ $(role) == gateway ]] && ! systemctl is-active --quiet sing-box; }; then
+    rm -rf "$tmp"; SELF_UPDATED=1; ok "Обновлено: $ver · продолжите install или enable"; return 0
   fi
   if HYT_INHERITED_LOCK=1 "$BIN" apply; then
     if [[ $(role) == gateway ]] && systemctl is-active --quiet hyt-cert.timer; then systemctl restart hyt-cert.timer || warn "Проверьте hyt-cert.timer"; fi
@@ -518,7 +518,7 @@ hyt_usage() {
   cat <<EOF
 hyt $SELF_VERSION · Hysteria2 + TrustTunnel
   install [server|gateway]   установка на свободном VPS
-  menu | status | apply | update | components | version | logs | speedtest
+  menu | status | apply | update | components | version | logs | speedtest | doctor
   cert [status|select|renew]   сертификаты и источник Teleport
   dns [remote|direct]          настройки DNS
   server: add NAME | del NAME | users | key NAME | link NAME
@@ -595,6 +595,9 @@ main() {
     passwd) need_role server; u_pass "$r" ;;
     logs) tail -n 60 "$LOG" ;;
     speedtest) hy_speedtest ;;
+    doctor) hy_diagnostics ;;
+    notify) need_role gateway; tg_setup ;;
+    settings) need_role server; srv_settings_menu ;;
     apply) role_apply ;;
     update) self_update ;;
     components) if [[ $(role) == server ]]; then srv_update; else gw_update_client && gw_update_singbox; fi ;;
@@ -615,7 +618,10 @@ main() {
       case ${r:-status} in
         status) ru_status ;; update) ru_update ;; enable) ru_enable ;; disable) ru_disable ;;
         add-direct) ru_exc_add direct "${3:-}" ;; add-proxy) ru_exc_add proxy "${3:-}" ;;
-        del) ru_exc_del "${3:-}" ;; exceptions) ru_exc_list ;; *) die "Неизвестная команда ru" ;;
+        del) ru_exc_del "${3:-}" ;; exceptions) ru_exc_list ;;
+        suffix|geoip) [[ ${3:-} == 0 || ${3:-} == 1 ]] || die "Укажите 0 или 1"
+          if [[ $r == suffix ]]; then gw_set RU_SUFFIX "$3"; else gw_set RU_GEOIP "$3"; fi ;;
+        *) die "Неизвестная команда ru" ;;
       esac ;;
     watchdog) need_role gateway; watchdog ;;
     renew) need_role gateway; gw_renew ;;

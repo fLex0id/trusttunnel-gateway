@@ -17,6 +17,7 @@ jobs:
           bash -n dist/hyt.sh
           test "$(bash dist/hyt.sh version)" = "hyt $(cat hyt/VERSION)"
           bash tests/test_hyt.sh
+          python3 tests/check_hyt_ui.py
       - name: Rocky Linux 9 and 10, Debian 13
         run: |
           for os in rockylinux:9 rockylinux:10 debian:13; do

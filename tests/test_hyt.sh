@@ -138,7 +138,7 @@ assert not e["has_ipv6"]
 PY
 cp "$d/endpoint.json" "$d/endpoint.before"
 if TT_KEY=tt://?garbage hy_import; then exit 1; fi
-cmp "$d/endpoint.json" "$d/endpoint.before"
+files_equal "$d/endpoint.json" "$d/endpoint.before"
 TT_HOST=vpn.example.test:8443 TT_USER=manual TT_PASS=fixture-secret TT_PROTO=http2 hy_import
 python3 - "$d/endpoint.json" <<'PY'
 import json,sys
