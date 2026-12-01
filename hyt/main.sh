@@ -368,25 +368,30 @@ gw_hop() { # [A-B|off]
   note "Откройте UDP $r в firewall хостера и заново выдайте клиентам ссылки (hyt show ИМЯ)."
 }
 gw_install() {
-  local host port mode names='' cert key cmode=external v hop tp_source='' cert_mode='' existing=0
+  local host port mode names='' cert key cmode=external hop tp_source='' existing=0
   [[ ! -f $HY_CONFIG ]] || existing=1
   section "1. Вход Hysteria2" "Порт 443 зарезервирован для Teleport. По умолчанию UDP/4433."
-  host=$(cf HY_HOST); port=$(cf HY_PORT); mode=$(cf HY_MODE); hop=$(cf HY_HOP)
-  host=${HY_HOST:-$host}; port=${HY_PORT:-$port}; mode=${HY_MODE:-$mode}; hop=${HY_HOP:-$hop}
+  host=${HY_HOST:-}; port=${HY_PORT:-}; mode=${HY_MODE:-}; hop=${HY_HOP:-}
+  # Saved values are defaults, not automatic answers. On resume the user can correct them.
   # Без терминала неверный диапазон — ошибка, а не молчаливое выключение.
   if [[ -n $hop && ! -t 0 ]] && ! v_hop "$hop"; then die "$(hy_hop_help)"; fi
-  ask host "Домен Hysteria2-шлюза" "" "" "Требуется FQDN" v_domain
+  ask host "Домен Hysteria2-шлюза" "$(cf HY_HOST)" "" "Требуется FQDN" v_domain
   v_domain "$host" || die "Некорректный FQDN"
   host=$(norm_domain "$host") || die "Некорректный FQDN"
-  ask port "UDP-порт (443 зарезервирован)" 4433 "" "Допустимый порт кроме 443" hy_valid_port
+  if (( existing )); then
+    port=${port:-$(cf HY_PORT)}
+    hy_valid_port "$port" && [[ $((10#$port)) == "$(cf HY_PORT)" ]] || die "Изменение порта существующей установки не поддерживается"
+  else
+    ask port "UDP-порт (443 зарезервирован)" "$(cf HY_PORT 4433)" "" "Допустимый порт кроме 443" hy_valid_port
+  fi
   hy_valid_port "$port" || die "Порт 443 запрещён"
   port=$((10#$port))
-  choose mode "Обфускация" salamander "salamander|Salamander|" "none|Без обфускации|"
+  choose mode "Обфускация" "$(cf HY_MODE salamander)" "salamander|Salamander|" "none|Без обфускации|"
   [[ $mode == salamander || $mode == none ]] || die "Неверный режим"
-  if [[ -n $(cf HY_PORT) && $(cf HY_PORT) != "$port" ]]; then die "Изменение порта существующей установки не поддерживается"; fi
+  if (( existing )) && [[ $(cf HY_PORT) != "$port" ]]; then die "Изменение порта существующей установки не поддерживается"; fi
   if [[ -n $(ss -H -lun "sport = :$port") ]] && [[ $(cf HY_PORT) != "$port" ]]; then die "UDP/$port занят"; fi
   note "Port hopping (по желанию): клиент меняет UDP-порт внутри диапазона; UDP/$port продолжает работать."
-  ask hop "Диапазон port hopping, например 20000-30000 (- — выключен)" "-" "" "$(hy_hop_help)" v_hop
+  ask hop "Диапазон port hopping, например 20000-30000 (- — выключен)" "$(cf HY_HOP -)" "" "$(hy_hop_help)" v_hop
   [[ $hop == - || $hop == off ]] && hop=
   if [[ ! -f $ETC/hy-users.json ]]; then
     names=${HY_CLIENTS:-}
@@ -457,8 +462,10 @@ gw_install() {
   fi
   ok "Hysteria2 $host:$port/UDP · $mode; 443 не изменялся"
   [[ -z $hop ]] || gw_hop
-  local n
-  while read -r n; do hy_show "$n"; done < <(py hy list)
+  local n clients
+  clients=$(py hy list) && [[ -n $clients ]] || die "Не удалось получить список клиентов; проверьте hyt list"
+  while read -r n; do hy_show "$n" || return 1; done <<<"$clients"
+  note "Управление: hyt (меню); hyt status — состояние."
 }
 gw_renew() {
   if [[ $(cf HY_CERT_MODE) == certbot ]]; then
@@ -488,7 +495,9 @@ self_update() {
   if [[ $ver == "$current" ]]; then rm -rf "$tmp"; ok "Актуальная версия $ver"; return 0; fi
   [[ $(printf '%s\n' "$current" "$ver" | sort -V | tail -1) == "$ver" ]] || { rm -rf "$tmp"; return 1; }
   if ! fetch "https://github.com/$TT_REPO/releases/download/hyt-v$ver/hyt.sh" "$tmp/hyt.sh" ||
-     ! fetch "https://github.com/$TT_REPO/releases/download/hyt-v$ver/hyt.sh.sha256" "$tmp/hyt.sh.sha256"; then rm -rf "$tmp"; return 1; fi
+     ! fetch "https://github.com/$TT_REPO/releases/download/hyt-v$ver/hyt.sh.sha256" "$tmp/hyt.sh.sha256"; then
+    rm -rf "$tmp"; warn "Релиз $ver недоступен или ещё не опубликован; установленный скрипт не изменён"; return 1
+  fi
   sum=$(cat "$tmp/hyt.sh.sha256")
   if [[ ! $sum =~ ^([a-f0-9]{64})[[:blank:]]{2}hyt\.sh$ ]]; then rm -rf "$tmp"; return 1; fi
   expected=${BASH_REMATCH[1]}
@@ -518,6 +527,7 @@ hyt_usage() {
   cat <<EOF
 hyt $SELF_VERSION · Hysteria2 + TrustTunnel
   install [server|gateway]   установка на свободном VPS
+  hyt без параметров — меню (при установленной роли); без терминала — справка.
   menu | status | apply | update | components | version | logs | speedtest | doctor
   cert [status|select|renew]   сертификаты и источник Teleport
   dns [remote|direct]          настройки DNS
@@ -531,14 +541,26 @@ EOF
 need_role() { [[ $(role) == "$1" ]] || die "Команда для роли $1"; }
 main() {
   local cmd=${1:-} r=${2:-}
-  conf_load
-  if [[ -z $cmd ]]; then
-    if [[ $(cf EDITION) == hyt ]] && hy_installed; then cmd=menu; else cmd=install; fi
-  fi
-  if [[ $cmd == menu && ! -t 0 ]]; then hyt_usage; return 0; fi
   [[ $cmd == version || $cmd == --version ]] && { echo "hyt $SELF_VERSION"; return; }
   [[ $cmd == help || $cmd == --help || $cmd == -h ]] && { hyt_usage; return; }
+  # A noninteractive invocation without arguments is informational, never an installer.
+  if [[ -z $cmd || $cmd == menu ]] && [[ ! -t 0 || ! -t 1 ]]; then
+    hyt_usage; return 0
+  fi
   [[ $EUID == 0 ]] || die "Нужны права root"
+  conf_load
+  if [[ -z $cmd ]]; then
+    # Presence of configuration, not service health, selects management.
+    if [[ -e $CONF || -L $CONF ]]; then cmd=menu; else cmd=install; fi
+  fi
+  if [[ $cmd == menu ]]; then
+    [[ $(cf EDITION) == hyt ]] || die "Нет конфигурации HYT. Для новой установки: hyt install. Чужие данные не изменены."
+    case $(role) in server|gateway) ;; *) die "Некорректная роль в $CONF; проверьте настройки. Автоматическая установка запрещена." ;; esac
+    [[ -x $BIN ]] || die "Управляющий файл $BIN отсутствует; используйте проверенный установщик с install."
+    # Read-only menu entry: no package manager, Python installation, or global lock.
+    # Each selected command obtains its own lock and checks ownership again.
+    hy_menu; return
+  fi
   # Shared paths are intentional. Never adopt or overwrite existing tt/mods implicitly.
   if [[ $cmd == guard || $cmd == guard-sb ]]; then :
   else
@@ -564,6 +586,7 @@ main() {
   os_detect
   install -d -m 700 "$ETC" && install -d -m 755 "$STATE" && touch "$LOG" && chmod 600 "$LOG" || die "Не удалось подготовить каталоги"
   if [[ $cmd == install ]]; then
+    case $(role) in ""|server|gateway) ;; *) die "Некорректная сохранённая роль; установка не выполняется" ;; esac
     [[ -d /run/systemd/system ]] || die "Требуется systemd"
     [[ -n $PM ]] || die "Требуется Debian/Ubuntu или Rocky Linux"
     hy_welcome
@@ -579,10 +602,6 @@ main() {
   fi
   py_install || die "Не удалось установить Python-модуль"
   conf_load
-  if [[ $cmd == menu ]]; then
-    flock -u 9; exec 9>&-
-    hy_menu; return
-  fi
   if [[ $(role) == gateway && $cmd != install && $cmd != enable && $cmd != disable && $cmd != status && $cmd != list && $cmd != show && $cmd != qr && $cmd != help && $cmd != cert && $cmd != update && $cmd != logs && $cmd != doctor && $cmd != notify ]]; then
     systemctl is-active --quiet sing-box || die "Шлюз остановлен; сначала hyt enable"
   fi
@@ -608,7 +627,7 @@ main() {
     del|remove|revoke) if [[ $(role) == server ]]; then [[ $(creds count) -gt 1 ]] || die "Нельзя удалить последнего пользователя"; u_del "$r"; else need_role gateway; hy_user_change del "$r"; fi ;;
     list) need_role gateway; py hy list ;;
     show) need_role gateway; hy_links "$r" ;;
-    qr) need_role gateway; py hy uri "$r" | qrencode -t ANSIUTF8 -l M -m 2 ;;
+    qr) need_role gateway; local uri; uri=$(py hy uri "$r") || return 1; printf '%s' "$uri" | qrencode -t ANSIUTF8 -l M -m 2 ;;
     obfs) need_role gateway; [[ $r == salamander || $r == none ]] || die "obfs salamander|none"; gw_set HY_MODE "$r" ;;
     hop) need_role gateway; gw_hop "$r" ;;
     endpoint) need_role gateway; hyt_endpoint ;;
