@@ -18,6 +18,7 @@ trap 'journalctl -u trusttunnel -u nginx -n 40 --no-pager >&2' ERR
 CERT_SELF_SIGNED=1 DOMAIN=hy-server.test USERS="gw phone" APP_DNS=cloudflare TT_VERSION=v1.3.1 ASSUME_YES=1 \
   bash dist/hyt.sh install server >"$d/install.log" 2>&1 || { tail -n 40 /var/log/tt.log >&2; exit 1; }
 systemctl is-active --quiet trusttunnel nginx
+python3 tests/check_hyt_menu.py server
 test -n "$(ss -H -ltn 'sport = :443')"
 test -n "$(ss -H -lun 'sport = :443')"
 curl -q -fsS --noproxy '*' --cacert /etc/tt/certs/hy-server.test/fullchain.pem --resolve hy-server.test:443:127.0.0.1 https://hy-server.test/ -o /dev/null

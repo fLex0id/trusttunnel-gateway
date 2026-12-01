@@ -146,3 +146,12 @@ e=json.load(open(sys.argv[1]))
 assert e["username"]=="manual" and e["addresses"]==["vpn.example.test:8443"]
 PY
 echo "Native tt://, malformed-link rollback, manual endpoint: OK"
+
+# A noninteractive default must pass the same validator as interactive input.
+if ( unset test_port; ask test_port "Reserved port" 443 "" "Reserved" hy_valid_port </dev/null ); then
+  echo "Reserved default accepted"; exit 1
+fi
+unset test_port
+ask test_port "Valid port" 4433 "" "Invalid" hy_valid_port </dev/null
+test "$test_port" = 4433
+echo "Noninteractive defaults use validators: OK"
