@@ -83,11 +83,24 @@ def main():
     with open("/run/hyt.lock","a") as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
         for args in ([],["menu"]):
-            terminal(args,[(label,None),("Выбор",b"0\n")])
+            steps=[(label,None)]
+            if phase!="incomplete":
+                steps += [("Сертификаты",None),("external" if role=="gateway" else "self (тестовый)",None)]
+            terminal(args,steps+[("Выбор",b"0\n")])
         if role=="gateway" and phase=="complete":
             terminal([],[(label,None),("Выбор",b"13\n"),
                          ("Выбрать источник",None),("Выбор",b"0\n"),
                          ("Любая клавиша",b"x"),(label,None),("Выбор",b"Q\n")])
+        if role=="gateway" and phase=="multiple":
+            terminal([],[(label,None),("Выбор",b"4\n"),
+                         ("Удаление клиента Hysteria2",None),("ci",None),("second",None),
+                         ("Выбор",b"2\n"),("Удалить second?",b"n\n"),
+                         ("Любая клавиша",b"x"),(label,None),("Выбор",b"0\n")])
+        if role=="gateway" and phase=="complete":
+            terminal([],[(label,None),("Выбор",b"4\n"),
+                         ("Удаление клиента Hysteria2",None),("ci",None),
+                         ("Последнего клиента нельзя удалить",None),
+                         ("Любая клавиша",b"x"),(label,None),("Выбор",b"0\n")])
         for args in ([],["menu"]):
             result=subprocess.run([BIN]+args,stdin=subprocess.DEVNULL,
                                   capture_output=True,text=True,timeout=10)

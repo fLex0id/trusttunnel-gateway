@@ -7,8 +7,8 @@
 На каждом VPS (от root):
 
 ```bash
-curl -fLO https://github.com/fLex0id/trusttunnel-gateway/releases/download/hyt-v1.2.1/hyt.sh
-curl -fLO https://github.com/fLex0id/trusttunnel-gateway/releases/download/hyt-v1.2.1/hyt.sh.sha256
+curl -fLO https://github.com/fLex0id/trusttunnel-gateway/releases/download/hyt-v1.2.2/hyt.sh
+curl -fLO https://github.com/fLex0id/trusttunnel-gateway/releases/download/hyt-v1.2.2/hyt.sh.sha256
 sha256sum -c hyt.sh.sha256 && bash hyt.sh install
 ```
 
@@ -47,3 +47,7 @@ HYT извлекает ключ и полную цепочку из одной �
 ## Обновление 1.2.1 — меню
 
 `hyt` и `hyt menu` на VPS с сохранённой ролью открывают управление, а не переустановку. Если установка не завершилась или отсутствуют компоненты, открывается меню восстановления; установка запускается только после явного выбора. Остановленный шлюз сохраняет обычное меню. При запуске без терминала команда без параметров выводит справку и ничего не устанавливает. После обновления проверьте `hyt version`, затем запустите `hyt`. Если обнаружена прежняя копия команды, проверьте `type -a hyt` и используйте `/usr/local/sbin/hyt update`, `hash -r`.
+
+## Обновление 1.2.2 — управление клиентами и сертификаты
+
+В меню шлюза пункт 4 показывает нумерованный список имён клиентов Hysteria2. Выберите номер, затем подтвердите удаление; 0 или Enter отменяет выбор. Последний клиент защищён от удаления. Пароли и ссылки не выводятся. В обеих ролях пункт «Сертификаты», его подменю и `hyt cert status` показывают сохранённый источник сертификата (для server — `CERT_CLIENT`, для gateway — `HY_CERT_MODE`).

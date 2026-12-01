@@ -32,15 +32,15 @@ ip(){ echo "1.1.1.1 via 192.0.2.1 dev eth0"; }
 fw_open 443/tcp 4433/udp
 grep -Fx 'firewalld-perm public 4433/udp' "$FW_LEDGER"
 grep -Fx 'firewalld-runtime public 4433/udp' "$FW_LEDGER"
-! grep -q '443/tcp' "$FW_LEDGER"
+if grep -q '443/tcp' "$FW_LEDGER"; then exit 1; fi
 fw_close 443/tcp 4433/udp
-! grep -q -- '--remove-port=443/tcp' "$d/calls"
+if grep -q -- '--remove-port=443/tcp' "$d/calls"; then exit 1; fi
 grep -q -- '--remove-port=4433/udp' "$d/calls"
 test ! -e "$d/perm" && test ! -e "$d/runtime"
 touch "$d/runtime"
 fw_open 4433/udp
 grep -Fx 'firewalld-perm public 4433/udp' "$FW_LEDGER"
-! grep -q '^firewalld-runtime' "$FW_LEDGER"
+if grep -q '^firewalld-runtime' "$FW_LEDGER"; then exit 1; fi
 fw_close 4433/udp
 test ! -e "$d/perm" && test -e "$d/runtime"
 echo "Firewalld owned rules only: OK"
@@ -57,7 +57,7 @@ grep -Fx 'ufw - 4433/udp' "$FW_LEDGER"
 fw_close 443/tcp 4433/udp
 grep -Fx -- '--force delete 3' "$d/ufw"
 grep -Fx -- '--force delete 2' "$d/ufw"
-! grep -Fx -- '--force delete 1' "$d/ufw"
+if grep -Fx -- '--force delete 1' "$d/ufw"; then exit 1; fi
 echo "UFW owned numbered rules only: OK"
 # Port hopping: range validation, foreign UDP listeners, generated rules.
 hy_ephemeral(){ echo "32768 60999"; }
@@ -155,3 +155,20 @@ unset test_port
 ask test_port "Valid port" 4433 "" "Invalid" hy_valid_port </dev/null
 test "$test_port" = 4433
 echo "Noninteractive defaults use validators: OK"
+
+# Certificate source is role-specific, including legacy/unknown state.
+CFG=([ROLE]=gateway [HY_CERT_MODE]=external)
+test "$(hy_cert_source)" = external
+CFG[HY_CERT_MODE]=teleport
+test "$(hy_cert_source)" = teleport
+CFG=([ROLE]=server [CERT_CLIENT]=certbot)
+test "$(hy_cert_source)" = certbot
+CFG[CERT_CLIENT]=acme
+test "$(hy_cert_source)" = acme.sh
+CFG[CERT_CLIENT]=self
+test "$(hy_cert_source)" = 'self (тестовый)'
+CFG[CERT_CLIENT]=external
+test "$(hy_cert_source)" = external
+unset 'CFG[CERT_CLIENT]'
+test "$(hy_cert_source)" = 'не указан'
+echo "Role-specific certificate source: OK"

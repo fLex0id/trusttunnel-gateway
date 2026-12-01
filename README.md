@@ -120,8 +120,8 @@ MIT. TrustTunnel, sing-box и WireGuard распространяются под 
 [Установка двух серверов одним hyt.sh](hyt/README.md). HYT 1.2.0: интерактивное меню, импорт tt:// / ttgw: / TOML / ручной ввод, сертификаты Teleport с автоматической синхронизацией, UDP/4433, выбор Salamander, опциональный port hopping, QR, оригинальная политика DNS/SRS. Локальные изменения могут применяться при недоступном TrustTunnel. Порт 443 внутреннего сервера зарезервирован для Teleport. Отдельный prerelease; существующий tt не заменяется.
 
 ```bash
-curl -fLO https://github.com/fLex0id/trusttunnel-gateway/releases/download/hyt-v1.2.1/hyt.sh
-curl -fLO https://github.com/fLex0id/trusttunnel-gateway/releases/download/hyt-v1.2.1/hyt.sh.sha256
+curl -fLO https://github.com/fLex0id/trusttunnel-gateway/releases/download/hyt-v1.2.2/hyt.sh
+curl -fLO https://github.com/fLex0id/trusttunnel-gateway/releases/download/hyt-v1.2.2/hyt.sh.sha256
 sha256sum -c hyt.sh.sha256 && bash hyt.sh install
 ```
 

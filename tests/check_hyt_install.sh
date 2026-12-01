@@ -52,8 +52,9 @@ python3 tests/check_hyt_menu.py gateway stopped
 systemctl start trusttunnel-client sing-box
 hy_user_change add second >/dev/null
 py hy list | grep -Fx second
+python3 tests/check_hyt_menu.py gateway multiple
 hy_user_change del second
-! py hy list | grep -Fx second
+if py hy list | grep -Fx second; then exit 1; fi
 gw_set HY_MODE none
 python3 -c 'import json; c=json.load(open("/etc/sing-box/config.json")); assert "obfs" not in c["inbounds"][0]'
 gw_set HY_MODE salamander

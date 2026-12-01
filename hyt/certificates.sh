@@ -92,11 +92,26 @@ hy_cert_select() {
   esac
   [[ $cert == /* && $key == /* ]] && hy_cert_check "$h" "$cert" "$key" || { err "TLS: проверьте цепочку, домен, срок и соответствие ключа"; return 1; }
 }
+# Both roles have different persisted certificate-source keys.
+hy_cert_source() {
+  local mode
+  case $(role) in
+    gateway) mode=$(cf HY_CERT_MODE external) ;;
+    server) mode=$(cf CERT_CLIENT) ;;
+    *) mode= ;;
+  esac
+  case $mode in
+    external|teleport|certbot) printf '%s\n' "$mode" ;;
+    acme) printf '%s\n' 'acme.sh' ;;
+    self) printf '%s\n' 'self (тестовый)' ;;
+    *) printf '%s\n' 'не указан' ;;
+  esac
+}
 hy_cert_cmd() {
   local action=${1:-status} cert key cmode tp_source
   if [[ $(role) == server ]]; then
     case $action in
-      status) openssl x509 -in "$(cert_dir)/fullchain.pem" -noout -subject -issuer -dates ;;
+      status) kv "Источник" "$(hy_cert_source)"; openssl x509 -in "$(cert_dir)/fullchain.pem" -noout -subject -issuer -dates ;;
       renew) if [[ $(cf CERT_CLIENT) == self ]]; then note "Тестовый самоподписанный сертификат не продлевается"; return 0; fi; cert_renew_check ;;
       *) note "На зарубежном сервере источник выбирается при установке (hyt install server)"; return 1 ;;
     esac
@@ -104,7 +119,7 @@ hy_cert_cmd() {
   fi
   need_role gateway
   case $action in
-    status) kv "Источник" "$(cf HY_CERT_MODE external)"
+    status) kv "Источник" "$(hy_cert_source)"
       [[ $(cf HY_CERT_MODE) != teleport ]] || kv "ACME-кэш" "$(cf HY_TP_SOURCE)"
       openssl x509 -in "$(cf HY_CERT)" -noout -subject -issuer -dates || return 1
       systemctl list-timers hyt-cert.timer --no-pager ;;

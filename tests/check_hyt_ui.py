@@ -28,6 +28,12 @@ py_install || exit 1
 case $2 in
   import) hy_import || exit 1 ;;
   welcome) hy_welcome ;;
+  delete)
+    py hy init alpha beta 123 || exit 1
+    # Stub only the mutating child command. The displayed registry and prompt are real.
+    fixture_delete(){ printf 'DELETE:%s:%s\n' "$1" "$2" >"$ETC/delete-call"; }
+    BIN=fixture_delete
+    hy_delete_menu || exit 1 ;;
   numeric) selected=; choose selected "Число" 1 "1|One|" "2|Two|" "3|Three|" "4|Four|" "5|Five|" "6|Six|" "7|Seven|" "8|Eight|"; [[ $selected == 8 ]] || exit 1
     selected=; pick_from selected "Выбор элемента" one two three four five six seven eight || exit 1
     [[ $selected == eight ]] || exit 1 ;;
@@ -80,5 +86,15 @@ if __name__=="__main__":
         ep=json.loads((path/"endpoint.json").read_text())
         assert ep["username"]=="manual" and ep["addresses"]==["vpn.example.test:8443"]
         session(path,[("Порядок установки".encode(),None)],mode="welcome")
+        session(path,[(b"123",None),(b"alpha",None),(b"beta",None),
+                      ("Выбор".encode(),b"99999999999999999999\n"),
+                      ("Выбор".encode(),b"03\n"),("Удалить beta?".encode(),b"n\n")],mode="delete")
+        assert not (path/"delete-call").exists()
+        session(path,[("Выбор".encode(),b"0\n")],mode="delete")
+        assert not (path/"delete-call").exists()
+        session(path,[("Выбор".encode(),b"\n")],mode="delete")
+        assert not (path/"delete-call").exists()
+        session(path,[("Выбор".encode(),b"1\n"),("Удалить 123?".encode(),b"y\n")],mode="delete")
+        assert (path/"delete-call").read_text()=="DELETE:del:123\n"
         session(path,[("Выбор".encode(),b"99999999999999999999\n"),("Выбор".encode(),b"08\n"),("Выбор элемента".encode(),b"08\n")],mode="numeric")
     print("Interactive retry, >4095-byte native URI, Enter/manual fallback, welcome: OK")
