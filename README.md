@@ -30,6 +30,27 @@ bash <(curl -fsSL https://raw.githubusercontent.com/fLex0id/trusttunnel-gateway/
 **Требования:** Rocky Linux 9/10 или Debian 12/13 (Alma, RHEL, Ubuntu должны работать, но не проверялись),
 systemd, x86_64 или aarch64, от 512 МБ RAM — при нехватке памяти скрипт сам добавит swap.
 
+## Debian 13: предупреждение systemd-ssh-generator (необязательно)
+
+Если на VPS в консоли повторяется сообщение `Failed to query local AF_VSOCK CID: Cannot assign requested address`, а SSH через AF_VSOCK не используется (в том числе для доступа со стороны хостера), можно отключить генератор. Выполните от root до или после установки tt/hyt:
+
+```bash
+mkdir -p /etc/systemd/system-generators
+ln -s /dev/null /etc/systemd/system-generators/systemd-ssh-generator
+systemctl daemon-reload
+```
+
+Перезагрузка не нужна. Обычная служба OpenSSH и Teleport не отключаются этой командой. Перед применением убедитесь, что есть независимый административный доступ, например VNC. Если ссылка уже существует и указывает на /dev/null, повторно создавать её не нужно; если там другой файл, не перезаписывайте его.
+
+Откат (только если ранее создана указанная ссылка):
+
+```bash
+rm /etc/systemd/system-generators/systemd-ssh-generator
+systemctl daemon-reload
+```
+
+Это необязательная системная настройка, не часть установки VPN. См. [Debian Bug #1137216](https://bugs.debian.org/1137216).
+
 ## Управление
 
 После установки всё делается командой `tt`: без параметров открывается меню, `tt help` — список команд.
