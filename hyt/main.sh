@@ -232,7 +232,7 @@ EOF
   printf '[Service]\nType=oneshot\nExecStart=%s ru update\n' "$BIN" >"$d/tt-ru.service"
   printf '[Timer]\nOnCalendar=weekly\nRandomizedDelaySec=1h\nPersistent=true\n[Install]\nWantedBy=timers.target\n' >"$d/tt-ru.timer"
   printf '[Service]\nType=oneshot\nExecStart=%s renew\n' "$BIN" >"$d/hyt-cert.service"
-  printf '[Timer]\nOnBootSec=2min\nOnUnitInactiveSec=10min\nPersistent=true\n[Install]\nWantedBy=timers.target\n' >"$d/hyt-cert.timer"
+  printf '[Timer]\nOnActiveSec=2min\nOnUnitInactiveSec=10min\n[Install]\nWantedBy=timers.target\n' >"$d/hyt-cert.timer"
 }
 gw_stage() {
   local s=$1
@@ -295,7 +295,7 @@ hy_pkgs() {
   local m; for m in python3 openssl curl gpg nft ss ip flock qrencode; do command -v "$m" >/dev/null || return 1; done
 }
 hy_import() {
-  local key=${TT_KEY:-} address=${TT_HOST:-} user=${TT_USER:-} pass=${TT_PASS:-} proto=${TT_PROTO:-http2} p=${TT_PORT:-443}
+  local key=${TT_KEY:-} address=${TT_HOST:-} user=${TT_USER:-} pass=${TT_PASS:-} proto=${TT_PROTO:-} p=${TT_PORT:-443}
   if [[ -n $key ]]; then
     if printf '%s' "$key" | py ep import -; then return 0; fi
     [[ -t 0 ]] || return 1
@@ -323,7 +323,7 @@ hy_import() {
     choose proto "Протокол TrustTunnel" http2 "http2|HTTP/2|TCP" "http3|HTTP/3|UDP"
     if TT_HOST="$address" TT_PORT="$((10#$p))" TT_USER="$user" TT_PASS="$pass" TT_PROTO="$proto" py ep set; then return 0; fi
     [[ -t 0 ]] || return 1
-    address=; user=; pass=; proto=http2; p=443
+    address=; user=; pass=; proto=; p=443
   done
 }
 hy_links() { # в stdout только ссылки, пояснения — в stderr
@@ -583,7 +583,7 @@ main() {
     flock -u 9; exec 9>&-
     hy_menu; return
   fi
-  if [[ $(role) == gateway && $cmd != install && $cmd != enable && $cmd != disable && $cmd != status && $cmd != list && $cmd != show && $cmd != qr && $cmd != help && $cmd != cert && $cmd != update && $cmd != logs ]]; then
+  if [[ $(role) == gateway && $cmd != install && $cmd != enable && $cmd != disable && $cmd != status && $cmd != list && $cmd != show && $cmd != qr && $cmd != help && $cmd != cert && $cmd != update && $cmd != logs && $cmd != doctor && $cmd != notify ]]; then
     systemctl is-active --quiet sing-box || die "Шлюз остановлен; сначала hyt enable"
   fi
   [[ $(role) != gateway ]] || hy_set_optional "$cmd" "$r"

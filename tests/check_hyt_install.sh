@@ -87,7 +87,9 @@ cat "$d/key2.pem" "$d/cert2.pem" "$d/cert.pem" >"$cache.next"
 mv "$cache.next" "$cache"
 old=$(cf HY_CERT)
 gw_exit_ip(){ return 1; }
-gw_renew
+# Invoke the exact service used by the timer, not a mock of the renewal command.
+systemctl start hyt-cert.service
+conf_load
 test "$(cf HY_CERT)" != "$old"
 test "$(openssl x509 -in "$(cf HY_CERT)" -noout -serial)" = serial=3039
 hy_cert_config_matches "$(cf HY_CERT)" "$(cf HY_KEY)"
