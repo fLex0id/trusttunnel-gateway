@@ -8,6 +8,8 @@ RE_IPV4='^([0-9]{1,3}\.){3}[0-9]{1,3}$'
 HY_CONFIG=/etc/sing-box/config.json
 FW_LEDGER=$ETC/hyt-firewall
 HY_MARK=0x54544832
+# 1 — изменение не затрагивает туннель: его недоступность не должна откатывать результат.
+HY_TUNNEL_OPTIONAL=0
 
 # Port ownership: never close a rule that was already present before installation.
 fw_open() {
@@ -90,8 +92,34 @@ hy_cert_check() {
   pub1=$(openssl x509 -in "$cert" -pubkey -noout) && pub2=$(openssl pkey -in "$key" -passin pass: -pubout) || return 1
   [[ -n $pub1 && $pub1 == "$pub2" ]]
 }
+# Port hopping: клиент меняет UDP-порт назначения, nftables перенаправляет весь диапазон на порт Hysteria2.
+# Диапазон не пересекается с эфемерными портами ядра: там живут исходящие сокеты самих служб.
+hy_ephemeral() { cat /proc/sys/net/ipv4/ip_local_port_range 2>/dev/null || echo "32768 60999"; }
+hy_hop_range() {
+  local a b lo hi
+  [[ $1 =~ ^([1-9][0-9]{3,4})-([1-9][0-9]{3,4})$ ]] || return 1
+  a=${BASH_REMATCH[1]} b=${BASH_REMATCH[2]}
+  (( a >= 1024 && a < b && b <= 65535 )) || return 1
+  read -r lo hi < <(hy_ephemeral)
+  (( b < lo || a > hi ))
+}
+v_hop() { [[ $1 == - || $1 == off ]] || hy_hop_range "$1"; }
+hy_hop_help() { local lo hi; read -r lo hi < <(hy_ephemeral); echo "Нужен диапазон A-B в пределах 1024–65535 вне $lo-$hi, например 20000-30000"; }
+hy_hop_busy() { # диапазон порт-Hysteria → чужие UDP-службы внутри диапазона
+  local list
+  list=$(ss -H -lun) || return 1
+  awk -v a="${1%-*}" -v b="${1#*-}" -v main="$2" '
+    $4 !~ /^(127\.|\[::1\])/ { p=$4; sub(/.*:/,"",p); p+=0; if (p>=a && p<=b && p!=main) print p }' <<<"$list" |
+    sort -un | tr '\n' ' '
+}
+hy_hop_check() { # диапазон порт-Hysteria
+  local busy
+  hy_hop_range "$1" || { err "$(hy_hop_help)"; return 1; }
+  busy=$(hy_hop_busy "$1" "$2") || { err "Не удалось проверить занятые порты"; return 1; }
+  [[ -z $busy ]] || { err "В диапазоне $1 уже слушают другие UDP-службы: $busy"; return 1; }
+}
 hy_guard() {
-  local dns uid
+  local dns uid hop port table=''
   uid=$(id -u sing-box) || return 1
   dns=$(python3 -I - "$HY_CONFIG" <<'PY'
 import ipaddress,json,sys
@@ -110,7 +138,24 @@ for s in json.load(open(sys.argv[1]))["dns"]["servers"]:
             print(f"ip daddr {ip} {proto} dport {p} accept")
 PY
 ) || return 1
+  hop=$(cf HY_HOP); port=$(cf HY_PORT 4433)
+  if [[ -n $hop ]]; then
+    # Revalidate on every apply and service restart, not only in the interactive command.
+    hy_valid_port "$port" || { err "Недопустимый порт Hysteria2"; return 1; }
+    port=$((10#$port))
+    hy_hop_check "$hop" "$port" || return 1
+    table="table ip hyt_hop {
+  chain prerouting {
+    type nat hook prerouting priority dstnat; policy accept;
+    iifname != \"lo\" fib daddr type local udp dport $hop counter redirect to :$port
+  }
+}"
+  fi
+  # Всё применяется одной транзакцией; при выключенном port hopping таблицы hyt_hop не остаётся.
   nft -f - <<NFT
+table ip hyt_hop
+delete table ip hyt_hop
+$table
 table inet hyt_guard
 delete table inet hyt_guard
 table inet hyt_guard {
@@ -213,8 +258,25 @@ gw_health() {
   unit_up trusttunnel-client 10 && unit_up sing-box 8 || return 1
   ss -H -lunp "sport = :$(cf HY_PORT)" | grep -Fq 'sing-box' || return 1
   nft list table inet tt_guard >/dev/null && nft list table inet hyt_guard >/dev/null || return 1
-  for i in {1..4}; do ip=$(gw_exit_ip) && [[ -n $ip ]] && break; sleep 2; done
-  [[ -n $ip ]] || { err "Нет выхода через TrustTunnel"; return 1; }
+  if [[ -n $(cf HY_HOP) ]]; then
+    nft list table ip hyt_hop | grep -F "redirect to :$(cf HY_PORT)" >/dev/null || { err "Port hopping не включился"; return 1; }
+  fi
+  for i in {1..4}; do
+    ip=$(gw_exit_ip) && [[ -n $ip ]] && return 0
+    (( HY_TUNNEL_OPTIONAL )) && break
+    sleep 2
+  done
+  if (( HY_TUNNEL_OPTIONAL )); then warn "TrustTunnel сейчас не отвечает; изменение, не касающееся туннеля, применено"; return 0; fi
+  err "Нет выхода через TrustTunnel"; return 1
+}
+hy_set_optional() { # команда подкоманда
+  HY_TUNNEL_OPTIONAL=0
+  case $1:${2:-} in
+    add:*|del:*|remove:*|revoke:*|obfs:*|hop:*|renew:*|enable:*|udp:tunnel|udp:block|ru:add-direct|ru:add-proxy|ru:del|ru:disable)
+      HY_TUNNEL_OPTIONAL=1 ;;
+    # apply (в том числе после обновления): не требуем туннель, только если он не работал и до изменения
+    apply:*) tunnel_alive || HY_TUNNEL_OPTIONAL=1 ;;
+  esac
 }
 gw_reconcile() {
   gw_guard && hy_guard && gw_health
@@ -235,15 +297,30 @@ hy_pkgs() {
 hy_import() {
   local key=${TT_KEY:-}
   if [[ -z $key ]]; then
-    note "Вставьте строку ttgw: из команды hyt key ИМЯ на зарубежном сервере."
-    ask_secret key "Ключ подключения TrustTunnel"
+    [[ -t 0 ]] || die "Нет ключа подключения: задайте TT_KEY (запуск без терминала)"
+    note "Вставьте строку ttgw: из команды hyt key ИМЯ на зарубежном сервере (ввод скрыт)."
+    while [[ -z $key ]]; do
+      # -n выводит терминал из построчного режима, иначе вставка обрезается на 4095 символах
+      IFS= read -r -s -n 65536 -p "$(ui_prompt "Ключ подключения TrustTunnel")" key || die "Ввод прерван"
+      echo
+    done
   fi
   printf '%s' "$key" | py ep import -
 }
-hy_show() {
-  local uri
+hy_links() { # в stdout только ссылки, пояснения — в stderr
+  local uri alt
   uri=$(py hy uri "$1") || return 1
   printf '%s\n' "$uri"
+  [[ -n $(cf HY_HOP) ]] || return 0
+  alt=$(py hy uri-ports "$1") || return 1
+  note "Выше — ссылка с параметром mport: приложение без его поддержки подключится на основной порт без прыжков." >&2
+  note "Ниже — для официального клиента Hysteria (диапазон на месте порта):" >&2
+  printf '%s\n' "$alt"
+}
+hy_show() {
+  local uri
+  hy_links "$1" || return 1
+  uri=$(py hy uri "$1") || return 1
   if [[ -t 1 ]]; then printf '%s' "$uri" | qrencode -t ANSIUTF8 -l M -m 2 || warn "QR не выведен"; fi
 }
 hy_user_change() {
@@ -259,10 +336,24 @@ hy_user_change() {
   if restore_files "$bk" "$ETC" hy-users.json && gw_apply; then rm -rf "$bk"; else warn "Откат не подтверждён: $bk"; fi
   return 1
 }
+gw_hop() { # [A-B|off]
+  local r=${1:-}
+  if [[ -n $r ]]; then
+    if [[ $r == off || $r == - ]]; then r=
+    else hy_hop_check "$r" "$(cf HY_PORT)" || return 1; fi
+    gw_set HY_HOP "$r" || return 1
+  fi
+  r=$(cf HY_HOP)
+  if [[ -z $r ]]; then ok "Port hopping выключен · клиенты используют UDP/$(cf HY_PORT)"; return 0; fi
+  ok "Port hopping: UDP $r → $(cf HY_PORT)"
+  note "Откройте UDP $r в firewall хостера и заново выдайте клиентам ссылки (hyt show ИМЯ)."
+}
 gw_install() {
-  local host port mode names cert key cmode=external v
-  host=$(cf HY_HOST); port=$(cf HY_PORT 4433); mode=$(cf HY_MODE)
-  host=${HY_HOST:-$host}; port=${HY_PORT:-$port}; mode=${HY_MODE:-$mode}
+  local host port mode names='' cert key cmode=external v hop
+  host=$(cf HY_HOST); port=$(cf HY_PORT); mode=$(cf HY_MODE); hop=$(cf HY_HOP)
+  host=${HY_HOST:-$host}; port=${HY_PORT:-$port}; mode=${HY_MODE:-$mode}; hop=${HY_HOP:-$hop}
+  # Без терминала неверный диапазон — ошибка, а не молчаливое выключение.
+  if [[ -n $hop && ! -t 0 ]] && ! v_hop "$hop"; then die "$(hy_hop_help)"; fi
   ask host "Домен Hysteria2-шлюза" "" "" "Требуется FQDN" v_domain
   host=$(norm_domain "$host")
   ask port "UDP-порт (443 зарезервирован)" 4433 "" "Допустимый порт кроме 443" hy_valid_port
@@ -272,11 +363,20 @@ gw_install() {
   [[ $mode == salamander || $mode == none ]] || die "Неверный режим"
   if [[ -n $(cf HY_PORT) && $(cf HY_PORT) != "$port" ]]; then die "Изменение порта существующей установки не поддерживается"; fi
   if [[ -n $(ss -H -lun "sport = :$port") ]] && [[ $(cf HY_PORT) != "$port" ]]; then die "UDP/$port занят"; fi
-  names=${HY_CLIENTS:-}
-  ask names "Клиенты через пробел" phone "" "Латиница, цифры, . _ -" v_users
+  note "Port hopping (по желанию): клиент меняет UDP-порт внутри диапазона; UDP/$port продолжает работать."
+  ask hop "Диапазон port hopping, например 20000-30000 (- — выключен)" "-" "" "$(hy_hop_help)" v_hop
+  [[ $hop == - || $hop == off ]] && hop=
+  if [[ ! -f $ETC/hy-users.json ]]; then
+    names=${HY_CLIENTS:-}
+    ask names "Клиенты через пробел" phone "" "Латиница, цифры, . _ -" v_users
+  fi
   hy_pkgs || die "Не удалось установить зависимости"
-  if [[ -f $ETC/endpoint.json ]]; then
+  if [[ -n $hop ]]; then hy_hop_check "$hop" "$port" || die "Port hopping не настроен"; fi
+  # Конфиг sing-box есть только после успешного запуска. Пока его нет, сохранённый ключ можно заменить.
+  if [[ -f $ETC/endpoint.json && -f $HY_CONFIG ]]; then
     [[ -z ${TT_KEY:-} ]] || die "Для смены сервера используйте hyt endpoint"
+  elif [[ -f $ETC/endpoint.json && -z ${TT_KEY:-} ]] && yesno "Оставить сохранённый сервер TrustTunnel ($(ep_info))?" y; then
+    ok "Сервер: $(ep_info)"
   else hy_import || die "Некорректный ключ"; fi
   # Endpoint pinning is mandatory, only the configured TrustTunnel IPv4 addresses are allowed.
   py ep pin || die "Не удалось определить IPv4 сервера"
@@ -291,6 +391,8 @@ gw_install() {
     fw_open 80/tcp || die "Не удалось открыть ACME TCP/80"
     "$(certbot_bin)" certonly --standalone --non-interactive --agree-tos --register-unsafely-without-email --cert-name "$host" -d "$host" || die "ACME не выдал сертификат; проверьте DNS и TCP/80"
     cmode=certbot
+    # Запомнить сразу: если следующий шаг не удастся, продление не должно потеряться.
+    conf_set HY_CERT_MODE certbot || die "Не удалось сохранить настройки"
   fi
   hy_cert_check "$host" "$cert" "$key" || die "TLS-сертификат не прошёл проверку"
   getent group sing-box >/dev/null || groupadd -r sing-box || die "groupadd sing-box"
@@ -300,18 +402,24 @@ gw_install() {
   if [[ ! -x $SB_BIN ]]; then sb_install "$SB_PINNED" || die "sing-box не установлен"; fi
   [[ $(id -gn sing-box) == sing-box && $(id -gn ttclient) == ttclient ]] || die "Неверные группы сервисных пользователей"
   if [[ ! -x $TTC_DIR/trusttunnel_client ]]; then bin_install client "$TTC_PINNED" || die "TrustTunnel client не установлен"; fi
-  DOH=${DOH:-quad9}; DOH_URL=${DOH_URL:-}; RU_DNS=${RU_DNS:-yandex-doh}; RU_DNS_CUSTOM=${RU_DNS_CUSTOM:-}
-  conf_set ROLE gateway HY_HOST "$host" HY_PORT "$port" HY_MODE "$mode" HY_CERT "$cert" HY_KEY "$key" HY_CERT_MODE "$cmode" PIN_MODE pin DOH "$DOH" DOH_URL "$DOH_URL" RU_DNS "$RU_DNS" RU_DNS_CUSTOM "$RU_DNS_CUSTOM" RU_DIRECT "$(cf RU_DIRECT 0)" RU_GUARD 1 RU_GEOIP 0 RU_SUFFIX 1 UDP_MODE tunnel LOG_LEVEL warn || die "Не удалось сохранить настройки"
+  # Повторный install сохраняет ранее выбранные настройки.
+  DOH=${DOH:-$(cf DOH quad9)}; DOH_URL=${DOH_URL:-$(cf DOH_URL)}
+  RU_DNS=${RU_DNS:-$(cf RU_DNS yandex-doh)}; RU_DNS_CUSTOM=${RU_DNS_CUSTOM:-$(cf RU_DNS_CUSTOM)}
+  conf_set ROLE gateway HY_HOST "$host" HY_PORT "$port" HY_MODE "$mode" HY_CERT "$cert" HY_KEY "$key" HY_CERT_MODE "$cmode" PIN_MODE pin DOH "$DOH" DOH_URL "$DOH_URL" RU_DNS "$RU_DNS" RU_DNS_CUSTOM "$RU_DNS_CUSTOM" HY_HOP "$hop" RU_DIRECT "$(cf RU_DIRECT 0)" RU_GUARD "$(cf RU_GUARD 1)" RU_GEOIP "$(cf RU_GEOIP 0)" RU_SUFFIX "$(cf RU_SUFFIX 1)" UDP_MODE "$(cf UDP_MODE tunnel)" LOG_LEVEL "$(cf LOG_LEVEL warn)" || die "Не удалось сохранить настройки"
   # shellcheck disable=SC2086
   py hy init $names || die "Не удалось создать клиентов"
   systemctl is-active --quiet sing-box || { if [[ -f $HY_CONFIG ]]; then systemctl start trusttunnel-client sing-box || die "Не удалось возобновить службы"; fi; }
-  gw_apply || die "Шлюз не запустился; журнал $LOG"
+  gw_apply || die "Шлюз не запустился; журнал $LOG. После исправления запустите install снова"
   fw_open "$port/udp" || { systemctl stop sing-box; die "Не удалось открыть UDP/$port"; }
   systemctl enable --now tt-watchdog.timer hyt-cert.timer || die "Таймеры не запустились"
-  if [[ $(cf RU_DIRECT 0) != 1 && ${RU_ENABLE:-1} == 1 ]]; then
-    ru_enable || die "Списки не активированы; шлюз остаётся в режиме всё через TrustTunnel"
+  # Только первое включение: после «hyt ru disable» повторный install его не отменяет.
+  if [[ $(cf RU_DIRECT 0) != 1 && -z $(cf RU_GENERATION) && ${RU_ENABLE:-1} == 1 ]]; then
+    # В подоболочке: ru_enable завершается через die, а ссылки клиентов нужно показать в любом случае.
+    ( ru_enable ) || warn "Списки не активированы: пока весь трафик идёт через TrustTunnel. Повторите: hyt ru enable"
+    conf_load
   fi
   ok "Hysteria2 $host:$port/UDP · $mode; 443 не изменялся"
+  [[ -z $hop ]] || gw_hop
   local n
   while read -r n; do hy_show "$n"; done < <(py hy list)
 }
@@ -324,6 +432,7 @@ gw_renew() {
 gw_status() {
   kv "Вход" "$(cf HY_HOST):$(cf HY_PORT)/UDP · $(cf HY_MODE)"
   kv "TrustTunnel" "$(ep_info)"
+  kv "Port hopping" "$(cf HY_HOP выключен)"
   systemctl is-active sing-box trusttunnel-client tt-watchdog.timer hyt-cert.timer || true
   ss -lunp "sport = :$(cf HY_PORT)"
   ru_status
@@ -367,7 +476,7 @@ hyt $SELF_VERSION · Hysteria2 + TrustTunnel
   status | apply | update | components | version
   server: add NAME | del NAME | users | key NAME | link NAME
   gateway: add NAME | del NAME | list | show NAME | qr NAME
-           obfs salamander|none | endpoint | repin | ru status|update|enable|disable
+           obfs salamander|none | hop [A-B|off] | endpoint | repin | ru status|update|enable|disable
            ru add-direct DOMAIN | add-proxy DOMAIN | del DOMAIN | exceptions
            udp auto|tunnel|block | disable | enable | renew
 EOF
@@ -419,6 +528,7 @@ main() {
   if [[ $(role) == gateway && $cmd != install && $cmd != enable && $cmd != disable && $cmd != status && $cmd != list && $cmd != show && $cmd != qr && $cmd != help ]]; then
     systemctl is-active --quiet sing-box || die "Шлюз остановлен; сначала hyt enable"
   fi
+  [[ $(role) != gateway ]] || hy_set_optional "$cmd" "$r"
   case $cmd in
     install) if [[ $(role) == server ]]; then srv_install; else gw_install; fi ;;
     status) if [[ $(role) == server ]]; then srv_status; else gw_status; fi ;;
@@ -431,9 +541,10 @@ main() {
     add) if [[ $(role) == server ]]; then u_add "$r"; else need_role gateway; hy_user_change add "$r"; fi ;;
     del|remove|revoke) if [[ $(role) == server ]]; then [[ $(creds count) -gt 1 ]] || die "Нельзя удалить последнего пользователя"; u_del "$r"; else need_role gateway; hy_user_change del "$r"; fi ;;
     list) need_role gateway; py hy list ;;
-    show) need_role gateway; py hy uri "$r" ;;
+    show) need_role gateway; hy_links "$r" ;;
     qr) need_role gateway; py hy uri "$r" | qrencode -t ANSIUTF8 -l M -m 2 ;;
     obfs) need_role gateway; [[ $r == salamander || $r == none ]] || die "obfs salamander|none"; gw_set HY_MODE "$r" ;;
+    hop) need_role gateway; gw_hop "$r" ;;
     endpoint) need_role gateway; hyt_endpoint ;;
     repin) need_role gateway; gw_repin ;;
     udp) need_role gateway; gw_udp "${r:-auto}" ;;
@@ -445,7 +556,7 @@ main() {
       esac ;;
     watchdog) need_role gateway; watchdog ;;
     renew) need_role gateway; gw_renew ;;
-    disable) need_role gateway; systemctl disable --now tt-watchdog.timer tt-ru.timer hyt-cert.timer sing-box trusttunnel-client && fw_close "$(cf HY_PORT)/udp" ;;
+    disable) need_role gateway; systemctl disable --now tt-watchdog.timer tt-ru.timer hyt-cert.timer sing-box trusttunnel-client && { nft delete table ip hyt_hop 2>/dev/null || true; } && fw_close "$(cf HY_PORT)/udp" ;;
     enable) need_role gateway; systemctl enable --now trusttunnel-client sing-box && gw_apply && fw_open "$(cf HY_PORT)/udp" && systemctl enable --now tt-watchdog.timer hyt-cert.timer ;;
     help|--help|-h) hyt_usage ;;
     *) hyt_usage; return 1 ;;

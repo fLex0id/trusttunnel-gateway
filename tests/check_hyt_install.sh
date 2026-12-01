@@ -10,6 +10,7 @@ cleanup() {
   systemctl disable --now tt-watchdog.timer tt-ru.timer hyt-cert.timer sing-box.service trusttunnel-client.service >/dev/null 2>&1 || true
   nft delete table inet hyt_guard 2>/dev/null || true
   nft delete table inet tt_guard 2>/dev/null || true
+  nft delete table ip hyt_hop 2>/dev/null || true
   rm -f /etc/systemd/system/{sing-box,trusttunnel-client,tt-watchdog,tt-ru,hyt-cert}.service /etc/systemd/system/{tt-watchdog,tt-ru,hyt-cert}.timer
   rm -f /usr/local/sbin/hyt /usr/local/bin/sing-box
   rm -rf /etc/tt /etc/sing-box /opt/trusttunnel_client /usr/local/lib/tt /var/lib/tt /var/lib/sing-box "$d"
@@ -53,4 +54,12 @@ gw_set HY_MODE salamander
 python3 -c 'import json; c=json.load(open("/etc/sing-box/config.json")); assert c["inbounds"][0]["obfs"]["type"]=="salamander"'
 test "$(stat -c %a /etc/tt/hy-users.json)" = 600
 test "$(stat -c %a /etc/sing-box/config.json)" = 640
-echo "Actual systemd, client lifecycle, mode switching: OK"
+gw_hop 20000-20100
+nft list table ip hyt_hop | grep -F 'redirect to :4433' >/dev/null
+# A restart of the unit restores the redirect through ExecStartPre.
+nft delete table ip hyt_hop
+systemctl restart sing-box
+nft list table ip hyt_hop | grep -F 'redirect to :4433' >/dev/null
+gw_hop off
+if nft list table ip hyt_hop >/dev/null 2>&1; then echo "hyt_hop left behind"; exit 1; fi
+echo "Actual systemd, client lifecycle, mode switching, port hopping: OK"

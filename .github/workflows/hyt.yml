@@ -107,4 +107,4 @@ jobs:
           if gh release view "$tag" >/dev/null 2>&1; then exit 0; fi
           cd dist
           sha256sum -c hyt.sh.sha256
-          gh release create "$tag" hyt.sh hyt.sh.sha256 --target "$GITHUB_SHA" --title "Hysteria2 + TrustTunnel standalone $version" --prerelease --latest=false --notes "Standalone two-role edition; UDP/4433, optional Salamander, original split DNS/SRS, verified key import and independent update."
+          gh release create "$tag" hyt.sh hyt.sh.sha256 --target "$GITHUB_SHA" --title "Hysteria2 + TrustTunnel standalone $version" --prerelease --latest=false --notes "Standalone two-role edition; UDP/4433, optional Salamander and port hopping (off by default), reserved 443 on the gateway, original split DNS/SRS, verified key import, improved local lifecycle during tunnel outage, independent update."

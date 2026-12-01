@@ -59,6 +59,68 @@ def check_dns():
         print("HY2 DNS",name,expected,"(UDP and TCP)",flush=True)
 
 
+def apply_hop(d, hop):
+    """Real hy_guard from the built script, with port hopping set to `hop` (empty = off)."""
+    script = """
+set -uo pipefail
+source <(sed '$d' "$1/dist/hyt.sh")
+HY_CONFIG=$2/config.json
+CFG[HY_PORT]=18446
+CFG[HY_HOP]=$3
+hy_guard
+"""
+    run("bash","-c",script,"test",str(ROOT),str(d),hop)
+
+
+def hop_packets():
+    table=json.loads(subprocess.check_output(["nft","-j","list","table","ip","hyt_hop"],text=True))
+    return sum(e["counter"]["packets"] for o in table["nftables"] if "rule" in o
+               for e in o["rule"]["expr"] if "counter" in e)
+
+
+def hop_test(d, binpath, settings, pem, mode):
+    for hop in ("21000-21050","20000-20050"):       # changing the range replaces the rule
+        apply_hop(d,hop)
+    listing=subprocess.check_output(["nft","list","table","ip","hyt_hop"],text=True)
+    assert "redirect to :18446" in listing and "20000-20050" in listing and "21000" not in listing, listing
+    tt.write_file(tt.CONF,pathlib.Path(tt.CONF).read_text()+'HY_HOP="20000-20050"\n',0o600)
+    import io
+    links={}
+    for action in ("uri","uri-ports"):
+        out=io.StringIO()
+        with contextlib.redirect_stdout(out): tt.hy_cmd([action,"ci"])
+        links[action]=out.getvalue().strip()
+    assert "@vpn.test:18446/?" in links["uri"] and parse_qs(urlsplit(links["uri"]).query)["mport"]==["20000-20050"]
+    assert "@vpn.test:20000-20050/?" in links["uri-ports"] and "mport" not in links["uri-ports"]
+    cpath=client_config(d,settings,pem,11087,mode=mode)
+    config=json.loads(cpath.read_text())
+    config["inbounds"]=config["inbounds"][:1]       # the main client still owns the DNS/UDP test ports
+    hy=config["outbounds"][0]
+    del hy["server_port"]
+    hy.update({"server_ports":["20000:20050"],"hop_interval":"5s"})
+    cpath.write_text(json.dumps(config))
+    # An input filter must never see the range: the redirect happens first (as with UFW/firewalld).
+    run("nft","add","table","inet","hyt_ci")
+    try:
+        run("nft","add","chain","inet","hyt_ci","input","{ type filter hook input priority 0 ; }")
+        run("nft","add","rule","inet","hyt_ci","input","udp","dport","20000-20050","drop")
+        with process(ns(CLIENT_NS,str(binpath),"run","-c",str(cpath)),d/"hop-client.log"):
+            for _ in range(20):
+                if client_curl("http://"+ORIGIN+":18081/",11087).returncode==0: break
+                time.sleep(.5)
+            deadline=time.time()+17          # at least three hop intervals
+            while time.time()<deadline:
+                result=client_curl("http://"+ORIGIN+":18081/",11087)
+                assert result.returncode==0 and result.stdout==MARKER, result.stderr
+                time.sleep(1)
+        assert hop_packets()>=2, "client did not hop"
+    finally:
+        run("nft","delete","table","inet","hyt_ci")
+    apply_hop(d,"")
+    assert subprocess.run(["nft","list","table","ip","hyt_hop"],capture_output=True).returncode!=0
+    print("HYT port hopping",mode,"(redirect, hops, links, disable): OK",flush=True)
+
+
 def hy2_test(d, stack, sb, pem, key, endpoint, mode):
     user=pwd.getpwnam("sing-box")
     binpath=d/"sing-box"
@@ -123,6 +185,7 @@ gw_guard && hy_guard && hy_guard
     send="import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.settimeout(8); s.sendto(b'udp-ci',('127.0.0.1',1054)); assert s.recv(64)==b'udp-ci'"
     run(*ns(CLIENT_NS,sys.executable,"-c",send))
     print("HYT UDP echo: OK",flush=True)
+    hop_test(d,binpath,settings,pem,mode)
     tt.hy_cmd(["add","second"])
     tt.hy_cmd(["del","ci"])
     settings2=tt.hy_load()

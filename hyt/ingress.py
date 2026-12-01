@@ -29,9 +29,17 @@ def hy_mode(c):
         die("режим: salamander или none")
     return m
 
+def hy_hop(c):
+    v = c.get("HY_HOP", "")
+    if v:
+        m = re.fullmatch(r"([1-9][0-9]{3,4})-([1-9][0-9]{3,4})", v)
+        if not m or not 1024 <= int(m.group(1)) < int(m.group(2)) <= 65535:
+            die("некорректный диапазон port hopping")
+    return v
+
 def hy_cmd(args):
     from urllib.parse import quote, urlencode
-    if not args: die("hy init|add|del|list|uri")
+    if not args: die("hy init|add|del|list|uri|uri-ports")
     action = args[0]
     if action == "init":
         if os.path.exists(HY_USERS):
@@ -57,7 +65,7 @@ def hy_cmd(args):
         if name not in u: die("нет клиента")
         if len(u)==1: die("последнего клиента нельзя удалить; используйте disable")
         del u[name]
-    elif action == "uri":
+    elif action in ("uri", "uri-ports"):
         if name not in u: die("нет клиента")
         c = load_conf()
         host = c["HY_HOST"]
@@ -66,7 +74,13 @@ def hy_cmd(args):
         q = {"sni":host,"insecure":"0"}
         if hy_mode(c)=="salamander":
             q.update({"obfs":"salamander","obfs-password":data["obfs"]})
-        print("hysteria2://%s@%s:%d/?%s#%s" % (quote(u[name],safe=""),host,hy_port(c),urlencode(q),quote(name,safe="")))
+        port, hop = str(hy_port(c)), hy_hop(c)
+        if action == "uri-ports":
+            if not hop: die("port hopping выключен")
+            port = hop                      # формат официального клиента: диапазон на месте порта
+        elif hop:
+            q["mport"] = hop                # формат сторонних приложений: основной порт + диапазон
+        print("hysteria2://%s@%s:%s/?%s#%s" % (quote(u[name],safe=""),host,port,urlencode(q),quote(name,safe="")))
         return 0
     else: die("неизвестная команда")
     write_file(HY_USERS,json.dumps(data)+"\n",0o600)
