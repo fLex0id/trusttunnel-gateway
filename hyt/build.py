@@ -18,6 +18,12 @@ def func(text, name):
     limit = next((i for i in range(start+1, len(lines)) if re.match(r"[A-Za-z_][A-Za-z0-9_]*\(\) \{", lines[i])), len(lines))
     end = next(i for i in range(limit-1, start, -1) if lines[i].rstrip() == "}")
     return "".join(lines[start:end+1])
+def rename_hints(text, pairs):
+    for old, new, count in pairs:
+        if text.count(old) != count:
+            raise ValueError("Shared source changed: " + old[:80])
+        text = text.replace(old, new)
+    return text
 def heredoc(name, text, tag):
     assert tag not in text.splitlines()
     return f"{name}() {{\n  cat <<'{tag}'\n{text.rstrip()}\n{tag}\n}}\n"
@@ -33,6 +39,11 @@ def main():
     py = replace_once(py, 'die("не удалось прочитать %s: %s" % (src, exc.strerror))', 'die("не удалось прочитать экспорт: %s" % exc.strerror)')
     py = replace_once(py, 'die("файл %s — не экспорт TrustTunnel (%s)" % (src, exc))', 'die("файл не является экспортом TrustTunnel")')
     py = replace_once(py, 'COMMANDS = {', read("hyt/ingress.py") + "\n\nCOMMANDS = {\n    'hy': hy_cmd,")
+    py = rename_hints(py, [
+        ("(на сервере: tt → Ключ для шлюза)", "(на сервере: hyt key ИМЯ)", 1),
+        ("выполните tt repin", "выполните hyt repin", 2),
+        ("обновите списки: tt ru update", "обновите списки: hyt ru update", 1),
+        ("changes become active after tt ru update", "changes become active after hyt ru update", 1)])
     ui = read("src/lib/ui.sh")
     core = read("src/lib/core.sh").replace("BIN=/usr/local/sbin/tt\n", "BIN=/usr/local/sbin/hyt\n")
     # Firewall and update ownership is handled by the edition-specific code.
@@ -50,6 +61,16 @@ def main():
     gw = read("src/lib/gateway.sh")
     names = """onoff ep_host ep_info doh_name ru_dns_name dns_explain_tunnel dns_explain_ru pick_doh v_ru_custom pick_ru_dns gw_exit_ip gw_apply gw_set gw_guard ru_count ru_fetch ru_active_dir ru_gc ru_download ru_update ru_enable ru_disable norm_dom ru_exc_change ru_exc_add ru_exc_del ru_exc_list ru_status tunnel_alive watchdog endpoint_rollback gw_repin udp_works gw_udp sb_install sb_version gw_update_client gw_update_singbox""".split()
     shared = "\n".join(func(gw,n) for n in names)
+    core = rename_hints(core, [("Меняйте через tt (меню) — после правки вручную выполните: tt apply",
+                                "Меняйте командами hyt — после правки вручную выполните: hyt apply", 1)])
+    srv = rename_hints(srv, [
+        ("(на готовом шлюзе: tt → Сменить сервер)", "(на готовом шлюзе: hyt endpoint)", 1),
+        ("Показать снова: tt key $1", "Показать снова: hyt key $1", 1),
+        ("(обновление — в меню tt)", "(обновление — hyt components)", 1),
+        ("Проверьте состояние: tt status", "Проверьте состояние: hyt status", 1),
+        ('kv "Управление" "tt"', 'kv "Управление" "hyt"', 1),
+        ("Для шлюза: tt key ИМЯ", "Для шлюза: hyt key ИМЯ", 1)])
+    shared = rename_hints(shared, [('warn "tt guard:', 'warn "hyt guard:', 1)])
     overlay = read("hyt/main.sh")
     out = "#!/usr/bin/env bash\n# hyt: standalone Hysteria2 + TrustTunnel\nset -uo pipefail\nexport PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\numask 022\n"
     out += "SELF_VERSION=" + ver + "\nPY_SHA=" + hashlib.sha256(py.encode()).hexdigest()[:16] + "\n"

@@ -59,3 +59,53 @@ grep -Fx -- '--force delete 3' "$d/ufw"
 grep -Fx -- '--force delete 2' "$d/ufw"
 ! grep -Fx -- '--force delete 1' "$d/ufw"
 echo "UFW owned numbered rules only: OK"
+# Port hopping: range validation, foreign UDP listeners, generated rules.
+hy_ephemeral(){ echo "32768 60999"; }
+hy_hop_range 20000-30000
+hy_hop_range 61000-65535
+for r in 1000-2000 30000-33000 40000-50000 30000-20000 20000-20000 20000-70000 20000 '20000-30000;x'; do
+  if hy_hop_range "$r"; then echo "Accepted invalid range $r"; exit 1; fi
+done
+ss(){ printf 'UNCONN 0 0 %s 0.0.0.0:*\n' 0.0.0.0:4433 127.0.0.1:20001 0.0.0.0:20002; }
+test "$(hy_hop_busy 4000-30000 4433)" = '20002 '
+HY_CONFIG=$d/sb.json
+echo '{"dns":{"servers":[]}}' >"$HY_CONFIG"
+id(){ echo 990; }
+nft(){ cat >"$d/nft"; }
+CFG=([HY_PORT]=4433)
+hy_guard
+if grep -q redirect "$d/nft"; then exit 1; fi
+grep -Fx 'delete table ip hyt_hop' "$d/nft"
+CFG[HY_HOP]=20000-30000
+hy_guard
+grep -F 'udp dport 20000-30000 counter redirect to :4433' "$d/nft"
+CFG[HY_HOP]='20000-30000 accept'
+if hy_guard; then exit 1; fi
+unset -f id nft
+echo "Port hopping validation and rules: OK"
+# A dead tunnel must not roll back local changes, but still rejects changes that depend on it.
+unit_up(){ return 0; }; ss(){ echo sing-box; }; nft(){ return 0; }; gw_exit_ip(){ return 1; }; sleep(){ :; }
+CFG=([HY_PORT]=4433)
+for c in del:phone obfs:none hop:off renew: enable: udp:block ru:disable; do
+  hy_set_optional "${c%%:*}" "${c#*:}"
+  gw_health >/dev/null 2>&1 || { echo "Rejected with tunnel down: $c"; exit 1; }
+done
+for c in install: endpoint: repin: components: udp:auto ru:enable ru:update; do
+  hy_set_optional "${c%%:*}" "${c#*:}"
+  if gw_health >/dev/null 2>&1; then echo "Accepted with tunnel down: $c"; exit 1; fi
+done
+tunnel_alive(){ return 0; }; hy_set_optional apply ''; test "$HY_TUNNEL_OPTIONAL" = 0
+tunnel_alive(){ return 1; }; hy_set_optional apply ''; test "$HY_TUNNEL_OPTIONAL" = 1
+unset -f unit_up ss nft gw_exit_ip sleep tunnel_alive
+echo "Tunnel-independent changes: OK"
+# Client links with and without port hopping, produced by the embedded Python.
+CONF=$d/tt.conf; LIB=$d/lib; PY=$LIB/tt.py; export TT_ETC=$d
+py_install
+conf_set HY_HOST gw.example.test HY_PORT 4433 HY_MODE salamander HY_HOP ''
+py hy init phone
+test "$(hy_links phone 2>/dev/null | wc -l)" = 1
+conf_set HY_HOP 20000-30000
+links=$(hy_links phone 2>/dev/null)
+grep -q '@gw\.example\.test:4433/?.*mport=20000-30000' <<<"$links"
+grep -q '@gw\.example\.test:20000-30000/?' <<<"$links"
+echo "Client links: OK"
