@@ -34,6 +34,34 @@ hy_speedtest() {
   fi
   curl -q -fsS -o /dev/null -m 40 -w 'Direct: %{speed_download} bytes/s\n' "$url"
 }
+# Read the validated client registry without running a mutating command or taking the apply lock.
+hy_delete_menu() {
+  local names answer n i
+  local -a clients=()
+  if ! names=$(py hy list); then warn "Не удалось получить список клиентов"; return 1; fi
+  if [[ -z $names ]]; then note "Список клиентов пуст"; return 0; fi
+  mapfile -t clients <<<"$names"
+  section "Удаление клиента Hysteria2" "Всего клиентов: ${#clients[@]}"
+  for i in "${!clients[@]}"; do
+    mi "$((i+1))" "${clients[i]}"
+  done
+  mi 0 "Назад"
+  if (( ${#clients[@]} == 1 )); then
+    note "Последнего клиента нельзя удалить; используйте hyt disable"
+    return 0
+  fi
+  while :; do
+    mpick answer
+    case $answer in 0|q|Q|"") return 0;; esac
+    if [[ $answer =~ ^[0-9]{1,6}$ ]] && (( 10#$answer >= 1 && 10#$answer <= ${#clients[@]} )); then
+      n=${clients[10#$answer-1]}
+      break
+    fi
+    warn "Выберите номер клиента из списка или 0 для отмены"
+  done
+  # The existing locked delete command revalidates the name and last-client guard.
+  if yesno "Удалить $n?" n; then "$BIN" del "$n"; else return 0; fi
+}
 hy_menu() {
   local c n value
   while :; do
@@ -60,13 +88,14 @@ hy_menu() {
       mhead "Шлюз"; mi 5 "Состояние"; mi 6 "Сменить сервер TrustTunnel"; mi 7 "Обновить закреплённый IP"
       mi 8 "Обфускация" "$(cf HY_MODE)"; mi 9 "Port hopping" "$(cf HY_HOP off)"
       mi 10 "DNS через туннель"; mi 11 "DNS напрямую"; mi 12 "Маршрутизация и списки"
-      mi 13 "Сертификаты" "$(cf HY_CERT_MODE external)"
+      mi 13 "Сертификаты" "$(hy_cert_source)"
       mhead "Обслуживание"; mi 14 "Обновить HYT"; mi 15 "Обновить компоненты"; mi 16 "Журнал"; mi 17 "Тест скорости"; mi 18 "Остановить"; mi 19 "Запустить"; mi 20 "Применить"; mi 21 "Диагностика"; mi 22 "Уведомления Telegram"; mi 0 "Выход"
       mpick c
       case $c in
         1) "$BIN" list ;;
-        2|3|4) n=; ask n "Имя клиента" "" "$NAME_RE" "Некорректное имя"
-          case $c in 2) "$BIN" add "$n" ;; 3) "$BIN" show "$n" && "$BIN" qr "$n" ;; 4) yesno "Удалить $n?" n && "$BIN" del "$n" ;; esac ;;
+        2|3) n=; ask n "Имя клиента" "" "$NAME_RE" "Некорректное имя"
+          case $c in 2) "$BIN" add "$n" ;; 3) "$BIN" show "$n" && "$BIN" qr "$n" ;; esac ;;
+        4) hy_delete_menu ;;
         5) "$BIN" status ;; 6) "$BIN" endpoint ;; 7) "$BIN" repin ;;
         8) value=; choose value "Обфускация" "$(cf HY_MODE)" "salamander|Salamander|" "none|Без обфускации|"; "$BIN" obfs "$value" ;;
         9) value=; ask value "Диапазон или off" "$(cf HY_HOP off)" "" "$(hy_hop_help)" v_hop; "$BIN" hop "$value" ;;
@@ -80,7 +109,7 @@ hy_menu() {
     else
       kv "TrustTunnel" "$(dot_state trusttunnel) · $(srv_domain)"
       mhead "Пользователи"; mi 1 "Список"; mi 2 "Добавить"; mi 3 "Ссылка"; mi 4 "Ключ для шлюза"; mi 5 "Сменить пароль"; mi 6 "Удалить"
-      mhead "Сервер"; mi 7 "Состояние"; mi 8 "DNS приложений"; mi 9 "Сертификаты"
+      mhead "Сервер"; mi 7 "Состояние"; mi 8 "DNS приложений"; mi 9 "Сертификаты" "$(hy_cert_source)"
       mhead "Обслуживание"; mi 10 "Обновить HYT"; mi 11 "Обновить TrustTunnel"; mi 12 "Журнал"; mi 13 "Тест скорости"; mi 14 "Применить"; mi 15 "Настройки сервера"; mi 16 "Диагностика"; mi 0 "Выход"
       mpick c
       case $c in
@@ -116,7 +145,7 @@ hy_ru_menu() {
 hy_cert_menu() {
   local c
   while :; do
-    conf_load; banner "Сертификаты" "$(cf HY_CERT_MODE)"; mi 1 "Состояние"
+    conf_load; banner "Сертификаты" "$(hy_cert_source)"; mi 1 "Состояние"
     [[ $(role) != gateway ]] || mi 2 "Выбрать источник" "Teleport / PEM / Certbot"
     mi 3 "Проверить / синхронизировать"; mi 0 "Назад"; mpick c
     case $c in 1) "$BIN" cert status ;; 2) [[ $(role) != gateway ]] || "$BIN" cert select ;; 3) "$BIN" cert renew ;; 0|q|Q|"") return ;; esac
