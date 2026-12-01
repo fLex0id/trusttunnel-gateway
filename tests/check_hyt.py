@@ -295,6 +295,21 @@ def main(bins, mode):
         finally: sys.stdin=orig_stdin
         assert tt.ep_load()["password"]==ep["password"]
         print("HYT actual endpoint key round trip: OK",flush=True)
+        native=subprocess.check_output([endpoint,str(d/"vpn.toml"),str(d/"hosts.toml"),"-c","ci","-a","127.0.0.1:18443","--format","deeplink"],text=True,timeout=20)
+        uri=next(line.strip() for line in native.splitlines() if line.strip().startswith("tt://"))
+        try:
+            sys.stdin=io.StringIO(uri)
+            tt.ep_cmd(["import","-"])
+        finally: sys.stdin=orig_stdin
+        native_ep=tt.ep_load()
+        for field in ("hostname","addresses","username","password","upstream_protocol"):
+            assert native_ep[field]==ep[field],field
+        assert not native_ep.get("skip_verification",False)
+        print("HYT real TrustTunnel native deeplink import: OK",flush=True)
+        tt.ep_cmd(["pin"])
+        tt.render_client(str(d))
+        os.chown(d/"trusttunnel_client.toml",0,user.pw_gid)
+        (d/"trusttunnel_client.toml").chmod(0o640)
         tt.write_file(tt.CONF,"\n".join(f'{k}="{v}"' for k,v in settings.items())+"\n",0o600)
         tt.hy_cmd(["init","ci"])
         cfg=tt.build_singbox(settings)

@@ -33,7 +33,7 @@ def main():
     py = read("src/py/tt.py")
     py = replace_once(py, "def build_singbox(c):", "def build_base_singbox(c):")
     # Keep one shared routing implementation, replacing only the ingress.
-    py = replace_once(py, '        else:\n            try:\n                ep = endpoint_from_toml(read_text(src))', '        elif src.startswith("tt://"):\n            die("Используйте ключ ttgw: из команды hyt key ИМЯ, а не ссылку приложения tt://")\n        else:\n            try:\n                ep = endpoint_from_toml(read_text(src))')
+    py = replace_once(py, '        else:\n            try:\n                ep = endpoint_from_toml(read_text(src))', '        elif src.startswith("tt://"):\n            ep = hy_decode_deeplink(src)\n        else:\n            try:\n                ep = endpoint_from_toml(read_text(src))')
     py = replace_once(py, 'src = (args[1] if len(args) > 1 else "").strip()', 'src = (sys.stdin.read(65537) if len(args) > 1 and args[1] == "-" else (args[1] if len(args) > 1 else "")).strip()\n        if len(src) > 65536: die("Слишком длинный ключ")')
     py = replace_once(py, 'data = zlib.decompress(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))).decode("utf-8")', 'dec = zlib.decompressobj()\n                data = dec.decompress(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)), 262145).decode("utf-8")\n                if not dec.eof or dec.unused_data or len(data) > 262144: raise ValueError("invalid key size")')
     py = replace_once(py, 'die("не удалось прочитать %s: %s" % (src, exc.strerror))', 'die("не удалось прочитать экспорт: %s" % exc.strerror)')
@@ -44,6 +44,7 @@ def main():
         ("выполните tt repin", "выполните hyt repin", 2),
         ("обновите списки: tt ru update", "обновите списки: hyt ru update", 1),
         ("changes become active after tt ru update", "changes become active after hyt ru update", 1)])
+    py = replace_once(py, '        ep = {k: v for k, v in ep.items() if k in EP_KEYS}', '        if not isinstance(ep, dict): die("некорректные параметры сервера")\n        ep = {k: v for k, v in ep.items() if k in EP_KEYS}')
     ui = read("src/lib/ui.sh")
     core = read("src/lib/core.sh").replace("BIN=/usr/local/sbin/tt\n", "BIN=/usr/local/sbin/hyt\n")
     # Firewall and update ownership is handled by the edition-specific code.
@@ -71,7 +72,7 @@ def main():
         ('kv "Управление" "tt"', 'kv "Управление" "hyt"', 1),
         ("Для шлюза: tt key ИМЯ", "Для шлюза: hyt key ИМЯ", 1)])
     shared = rename_hints(shared, [('warn "tt guard:', 'warn "hyt guard:', 1)])
-    overlay = read("hyt/main.sh")
+    overlay = read("hyt/main.sh") + "\n" + read("hyt/certificates.sh") + "\n" + read("hyt/menu.sh")
     out = "#!/usr/bin/env bash\n# hyt: standalone Hysteria2 + TrustTunnel\nset -uo pipefail\nexport PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\numask 022\n"
     out += "SELF_VERSION=" + ver + "\nPY_SHA=" + hashlib.sha256(py.encode()).hexdigest()[:16] + "\n"
     out += "\n".join((ui,core,srv,shared,overlay,heredoc("py_source",py,"HYT_PY_EOF"),heredoc("gpg_key",read("src/keys/adguard-trusttunnel.asc"),"HYT_GPG_EOF"),'main "$@"\n'))

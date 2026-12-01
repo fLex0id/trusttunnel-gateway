@@ -63,3 +63,46 @@ nft list table ip hyt_hop | grep -F 'redirect to :4433' >/dev/null
 gw_hop off
 if nft list table ip hyt_hop >/dev/null 2>&1; then echo "hyt_hop left behind"; exit 1; fi
 echo "Actual systemd, client lifecycle, mode switching, port hopping: OK"
+
+# Simulate Teleport's root-only ACME cache with the exact PEM layout.
+umask 077
+cache="$d/teleport-cache"
+cat "$d/key.pem" "$d/cert.pem" >"$cache"
+chmod 600 "$cache"
+original=$(sha256sum "$cache")
+HY_CERT_MODE=teleport HY_TP_SOURCE="$cache" hy_cert_cmd select
+test "$(cf HY_CERT_MODE)" = teleport
+test "$(sha256sum "$cache")" = "$original"
+test "$(stat -c %a "$(cf HY_KEY)")" = 600
+test "$(stat -c %a "$(dirname "$(cf HY_KEY)")")" = 700
+systemctl is-active --quiet hyt-cert.timer
+hy_cert_config_matches "$(cf HY_CERT)" "$(cf HY_KEY)"
+p=$(systemctl show -p MainPID --value sing-box)
+gw_renew
+test "$(systemctl show -p MainPID --value sing-box)" = "$p"
+openssl req -new -newkey rsa:2048 -nodes -subj /CN=hy-ci.test -keyout "$d/key2.pem" -out "$d/req2.pem" >/dev/null 2>&1
+printf 'subjectAltName=DNS:hy-ci.test\nextendedKeyUsage=serverAuth\n' >"$d/ext"
+openssl x509 -req -in "$d/req2.pem" -CA "$d/cert.pem" -CAkey "$d/key.pem" -set_serial 12345 -days 1 -extfile "$d/ext" -out "$d/cert2.pem" >/dev/null 2>&1
+cat "$d/key2.pem" "$d/cert2.pem" "$d/cert.pem" >"$cache.next"
+mv "$cache.next" "$cache"
+old=$(cf HY_CERT)
+gw_exit_ip(){ return 1; }
+# Invoke the exact service used by the timer, not a mock of the renewal command.
+systemctl start hyt-cert.service
+conf_load
+test "$(cf HY_CERT)" != "$old"
+test "$(openssl x509 -in "$(cf HY_CERT)" -noout -serial)" = serial=3039
+hy_cert_config_matches "$(cf HY_CERT)" "$(cf HY_KEY)"
+systemctl is-active --quiet sing-box
+test "$(systemctl show -p MainPID --value sing-box)" != "$p"
+old=$(cf HY_CERT)
+p=$(systemctl show -p MainPID --value sing-box)
+printf 'not a certificate\n' >"$cache"
+if gw_renew; then exit 1; fi
+test "$(cf HY_CERT)" = "$old"
+cat "$d/key.pem" "$d/cert2.pem" "$d/cert.pem" >"$cache"
+if gw_renew; then exit 1; fi
+test "$(cf HY_CERT)" = "$old"
+test "$(systemctl show -p MainPID --value sing-box)" = "$p"
+hy_cert_config_matches "$(cf HY_CERT)" "$(cf HY_KEY)"
+echo "Teleport ACME fixture: select, unchanged no restart, renewal while remote down, invalid/mismatched rejection: OK"

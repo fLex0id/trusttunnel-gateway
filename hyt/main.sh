@@ -232,7 +232,7 @@ EOF
   printf '[Service]\nType=oneshot\nExecStart=%s ru update\n' "$BIN" >"$d/tt-ru.service"
   printf '[Timer]\nOnCalendar=weekly\nRandomizedDelaySec=1h\nPersistent=true\n[Install]\nWantedBy=timers.target\n' >"$d/tt-ru.timer"
   printf '[Service]\nType=oneshot\nExecStart=%s renew\n' "$BIN" >"$d/hyt-cert.service"
-  printf '[Timer]\nOnCalendar=hourly\nRandomizedDelaySec=10min\nPersistent=true\n[Install]\nWantedBy=timers.target\n' >"$d/hyt-cert.timer"
+  printf '[Timer]\nOnActiveSec=2min\nOnUnitInactiveSec=10min\n[Install]\nWantedBy=timers.target\n' >"$d/hyt-cert.timer"
 }
 gw_stage() {
   local s=$1
@@ -272,7 +272,7 @@ gw_health() {
 hy_set_optional() { # команда подкоманда
   HY_TUNNEL_OPTIONAL=0
   case $1:${2:-} in
-    add:*|del:*|remove:*|revoke:*|obfs:*|hop:*|renew:*|enable:*|udp:tunnel|udp:block|ru:add-direct|ru:add-proxy|ru:del|ru:disable)
+    add:*|del:*|remove:*|revoke:*|obfs:*|hop:*|renew:*|cert:*|enable:*|udp:tunnel|udp:block|ru:add-direct|ru:add-proxy|ru:del|ru:disable)
       HY_TUNNEL_OPTIONAL=1 ;;
     # apply (в том числе после обновления): не требуем туннель, только если он не работал и до изменения
     apply:*) tunnel_alive || HY_TUNNEL_OPTIONAL=1 ;;
@@ -295,17 +295,36 @@ hy_pkgs() {
   local m; for m in python3 openssl curl gpg nft ss ip flock qrencode; do command -v "$m" >/dev/null || return 1; done
 }
 hy_import() {
-  local key=${TT_KEY:-}
-  if [[ -z $key ]]; then
-    [[ -t 0 ]] || die "Нет ключа подключения: задайте TT_KEY (запуск без терминала)"
-    note "Вставьте строку ttgw: из команды hyt key ИМЯ на зарубежном сервере (ввод скрыт)."
-    while [[ -z $key ]]; do
-      # -n выводит терминал из построчного режима, иначе вставка обрезается на 4095 символах
-      IFS= read -r -s -n 65536 -p "$(ui_prompt "Ключ подключения TrustTunnel")" key || die "Ввод прерван"
-      echo
-    done
+  local key=${TT_KEY:-} address=${TT_HOST:-} user=${TT_USER:-} pass=${TT_PASS:-} proto=${TT_PROTO:-} p=${TT_PORT:-443}
+  if [[ -n $key ]]; then
+    if printf '%s' "$key" | py ep import -; then return 0; fi
+    [[ -t 0 ]] || return 1
+    key=
   fi
-  printf '%s' "$key" | py ep import -
+  while :; do
+    if [[ -z $address ]]; then
+      [[ -t 0 ]] || { err "Задайте TT_KEY или TT_HOST, TT_USER, TT_PASS"; return 1; }
+      note "На зарубежном сервере: hyt key ИМЯ или tt key ИМЯ."
+      note "Вставьте ttgw:, tt:// или путь к TOML. Enter без ключа — ручной ввод. Ctrl+C — выход."
+      IFS= read -r -s -n 65536 -p "$(ui_prompt 'Ключ подключения TrustTunnel')" key || return 1
+      echo
+      if [[ -n $key ]]; then
+        if printf '%s' "$key" | py ep import -; then return 0; fi
+        warn "Ключ не принят. Повторите ввод или нажмите Enter для ручной настройки."
+        key=
+        continue
+      fi
+      ask address "Адрес TrustTunnel (домен или IPv4, с портом)" "" '^[A-Za-z0-9.-]+(:[0-9]{1,5})?$' "Пример: vpn.example.com:443"
+    fi
+    if [[ $address == *:* ]]; then p=${address##*:}; address=${address%:*}; fi
+    if ! v_port "$p"; then warn "Некорректный порт"; [[ -t 0 ]] || return 1; address=; p=443; continue; fi
+    ask user "Логин TrustTunnel" "" '^[^[:space:]]+$' "Логин без пробелов"
+    ask_secret pass "Пароль TrustTunnel (не отображается)"
+    choose proto "Протокол TrustTunnel" http2 "http2|HTTP/2|TCP" "http3|HTTP/3|UDP"
+    if TT_HOST="$address" TT_PORT="$((10#$p))" TT_USER="$user" TT_PASS="$pass" TT_PROTO="$proto" py ep set; then return 0; fi
+    [[ -t 0 ]] || return 1
+    address=; user=; pass=; proto=; p=443
+  done
 }
 hy_links() { # в stdout только ссылки, пояснения — в stderr
   local uri alt
@@ -349,13 +368,16 @@ gw_hop() { # [A-B|off]
   note "Откройте UDP $r в firewall хостера и заново выдайте клиентам ссылки (hyt show ИМЯ)."
 }
 gw_install() {
-  local host port mode names='' cert key cmode=external v hop
+  local host port mode names='' cert key cmode=external v hop tp_source='' cert_mode='' existing=0
+  [[ ! -f $HY_CONFIG ]] || existing=1
+  section "1. Вход Hysteria2" "Порт 443 зарезервирован для Teleport. По умолчанию UDP/4433."
   host=$(cf HY_HOST); port=$(cf HY_PORT); mode=$(cf HY_MODE); hop=$(cf HY_HOP)
   host=${HY_HOST:-$host}; port=${HY_PORT:-$port}; mode=${HY_MODE:-$mode}; hop=${HY_HOP:-$hop}
   # Без терминала неверный диапазон — ошибка, а не молчаливое выключение.
   if [[ -n $hop && ! -t 0 ]] && ! v_hop "$hop"; then die "$(hy_hop_help)"; fi
   ask host "Домен Hysteria2-шлюза" "" "" "Требуется FQDN" v_domain
-  host=$(norm_domain "$host")
+  v_domain "$host" || die "Некорректный FQDN"
+  host=$(norm_domain "$host") || die "Некорректный FQDN"
   ask port "UDP-порт (443 зарезервирован)" 4433 "" "Допустимый порт кроме 443" hy_valid_port
   hy_valid_port "$port" || die "Порт 443 запрещён"
   port=$((10#$port))
@@ -370,31 +392,26 @@ gw_install() {
     names=${HY_CLIENTS:-}
     ask names "Клиенты через пробел" phone "" "Латиница, цифры, . _ -" v_users
   fi
-  hy_pkgs || die "Не удалось установить зависимости"
+  section "2. Подготовка системы"
+  ensure_swap
+  run "Установка зависимостей" hy_pkgs || die "Не удалось установить зависимости"
   if [[ -n $hop ]]; then hy_hop_check "$hop" "$port" || die "Port hopping не настроен"; fi
+  section "3. Сервер TrustTunnel" "Используйте готовый зарубежный сервер, tt или hyt."
   # Конфиг sing-box есть только после успешного запуска. Пока его нет, сохранённый ключ можно заменить.
   if [[ -f $ETC/endpoint.json && -f $HY_CONFIG ]]; then
-    [[ -z ${TT_KEY:-} ]] || die "Для смены сервера используйте hyt endpoint"
-  elif [[ -f $ETC/endpoint.json && -z ${TT_KEY:-} ]] && yesno "Оставить сохранённый сервер TrustTunnel ($(ep_info))?" y; then
+    [[ -z ${TT_KEY:-}${TT_HOST:-} ]] || die "Для смены сервера используйте hyt endpoint"
+  elif [[ -f $ETC/endpoint.json && -z ${TT_KEY:-}${TT_HOST:-} ]] && yesno "Оставить сохранённый сервер TrustTunnel ($(ep_info))?" y; then
     ok "Сервер: $(ep_info)"
   else hy_import || die "Некорректный ключ"; fi
   # Endpoint pinning is mandatory, only the configured TrustTunnel IPv4 addresses are allowed.
   py ep pin || die "Не удалось определить IPv4 сервера"
-  cert=${HY_CERT:-$(cf HY_CERT "/etc/letsencrypt/live/$host/fullchain.pem")}
-  key=${HY_KEY:-$(cf HY_KEY "/etc/letsencrypt/live/$host/privkey.pem")}
-  cmode=$(cf HY_CERT_MODE external)
-  [[ $cert == /* && $key == /* ]] || die "Укажите абсолютные пути сертификата и ключа"
-  if [[ ! -r $cert || ! -r $key ]]; then
-    [[ -z ${HY_CERT:-} && -z ${HY_KEY:-} ]] || die "Не найден указанный сертификат/ключ"
-    [[ -z $(ss -H -ltn 'sport = :80') ]] || die "TCP/80 занят — укажите HY_CERT и HY_KEY существующего сертификата"
-    certbot_install || die "Не удалось установить certbot"
-    fw_open 80/tcp || die "Не удалось открыть ACME TCP/80"
-    "$(certbot_bin)" certonly --standalone --non-interactive --agree-tos --register-unsafely-without-email --cert-name "$host" -d "$host" || die "ACME не выдал сертификат; проверьте DNS и TCP/80"
-    cmode=certbot
-    # Запомнить сразу: если следующий шаг не удастся, продление не должно потеряться.
-    conf_set HY_CERT_MODE certbot || die "Не удалось сохранить настройки"
-  fi
-  hy_cert_check "$host" "$cert" "$key" || die "TLS-сертификат не прошёл проверку"
+  section "4. Сертификат Hysteria2" "Можно использовать сертификат Teleport без повторного выпуска."
+  while ! hy_cert_select "$host"; do
+    [[ -t 0 ]] || die "Не удалось подготовить сертификат"
+    yesno "Вернуться к выбору сертификата?" y || die "Установка прервана; повторите hyt install gateway"
+    unset HY_CERT HY_KEY HY_CERT_MODE HY_TP_SOURCE
+  done
+  section "5. Компоненты"
   getent group sing-box >/dev/null || groupadd -r sing-box || die "groupadd sing-box"
   id sing-box >/dev/null 2>&1 || useradd -r -g sing-box -d /var/lib/sing-box -s /sbin/nologin -M sing-box || die "useradd sing-box"
   getent group ttclient >/dev/null || groupadd -r ttclient || die "groupadd ttclient"
@@ -403,17 +420,37 @@ gw_install() {
   [[ $(id -gn sing-box) == sing-box && $(id -gn ttclient) == ttclient ]] || die "Неверные группы сервисных пользователей"
   if [[ ! -x $TTC_DIR/trusttunnel_client ]]; then bin_install client "$TTC_PINNED" || die "TrustTunnel client не установлен"; fi
   # Повторный install сохраняет ранее выбранные настройки.
-  DOH=${DOH:-$(cf DOH quad9)}; DOH_URL=${DOH_URL:-$(cf DOH_URL)}
-  RU_DNS=${RU_DNS:-$(cf RU_DNS yandex-doh)}; RU_DNS_CUSTOM=${RU_DNS_CUSTOM:-$(cf RU_DNS_CUSTOM)}
-  conf_set ROLE gateway HY_HOST "$host" HY_PORT "$port" HY_MODE "$mode" HY_CERT "$cert" HY_KEY "$key" HY_CERT_MODE "$cmode" PIN_MODE pin DOH "$DOH" DOH_URL "$DOH_URL" RU_DNS "$RU_DNS" RU_DNS_CUSTOM "$RU_DNS_CUSTOM" HY_HOP "$hop" RU_DIRECT "$(cf RU_DIRECT 0)" RU_GUARD "$(cf RU_GUARD 1)" RU_GEOIP "$(cf RU_GEOIP 0)" RU_SUFFIX "$(cf RU_SUFFIX 1)" UDP_MODE "$(cf UDP_MODE tunnel)" LOG_LEVEL "$(cf LOG_LEVEL warn)" || die "Не удалось сохранить настройки"
+  section "6. DNS и маршрутизация"
+  if [[ -z ${DOH:-} && $existing == 0 && -z $(cf DOH) && -t 0 ]]; then
+    DOH=quad9; DOH_URL=; dns_explain_tunnel; pick_doh
+  else DOH=${DOH:-$(cf DOH quad9)}; DOH_URL=${DOH_URL:-$(cf DOH_URL)}; fi
+  if [[ -z ${RU_ENABLE:-} && $existing == 0 ]]; then
+    if yesno "Российские ресурсы напрямую, остальное через TrustTunnel?" y; then RU_ENABLE=1; else RU_ENABLE=0; fi
+  fi
+  if [[ -z ${RU_DNS:-} && $existing == 0 && -z $(cf RU_DNS) && ${RU_ENABLE:-1} == 1 && -t 0 ]]; then
+    RU_DNS=yandex-doh; RU_DNS_CUSTOM=; dns_explain_ru; pick_ru_dns
+  else RU_DNS=${RU_DNS:-$(cf RU_DNS yandex-doh)}; RU_DNS_CUSTOM=${RU_DNS_CUSTOM:-$(cf RU_DNS_CUSTOM)}; fi
+  local install_backup=''
+  if (( existing )); then
+    install_backup=$(mktemp -d) || die "Не удалось создать резервную копию"
+    snapshot_files "$install_backup" "$ETC" tt.conf || die "Не удалось сохранить прежние настройки"
+  fi
+  conf_set ROLE gateway HY_HOST "$host" HY_PORT "$port" HY_MODE "$mode" HY_CERT "$cert" HY_KEY "$key" HY_CERT_MODE "$cmode" HY_TP_SOURCE "$tp_source" PIN_MODE pin DOH "$DOH" DOH_URL "$DOH_URL" RU_DNS "$RU_DNS" RU_DNS_CUSTOM "$RU_DNS_CUSTOM" HY_HOP "$hop" RU_DIRECT "$(cf RU_DIRECT 0)" RU_GUARD "$(cf RU_GUARD 1)" RU_GEOIP "$(cf RU_GEOIP 0)" RU_SUFFIX "$(cf RU_SUFFIX 1)" UDP_MODE "$(cf UDP_MODE tunnel)" LOG_LEVEL "$(cf LOG_LEVEL warn)" || die "Не удалось сохранить настройки"
   # shellcheck disable=SC2086
   py hy init $names || die "Не удалось создать клиентов"
   systemctl is-active --quiet sing-box || { if [[ -f $HY_CONFIG ]]; then systemctl start trusttunnel-client sing-box || die "Не удалось возобновить службы"; fi; }
-  gw_apply || die "Шлюз не запустился; журнал $LOG. После исправления запустите install снова"
+  section "7. Запуск и проверка"
+  if ! gw_apply; then
+    if [[ -n $install_backup ]]; then
+      if restore_files "$install_backup" "$ETC" tt.conf && conf_load && gw_apply; then rm -rf "$install_backup"; else warn "Проверьте откат настроек: $install_backup"; fi
+    fi
+    die "Шлюз не запустился; журнал $LOG. После исправления запустите install снова"
+  fi
+  [[ -z $install_backup ]] || rm -rf "$install_backup"
   fw_open "$port/udp" || { systemctl stop sing-box; die "Не удалось открыть UDP/$port"; }
   systemctl enable --now tt-watchdog.timer hyt-cert.timer || die "Таймеры не запустились"
   # Только первое включение: после «hyt ru disable» повторный install его не отменяет.
-  if [[ $(cf RU_DIRECT 0) != 1 && -z $(cf RU_GENERATION) && ${RU_ENABLE:-1} == 1 ]]; then
+  if [[ $(cf RU_DIRECT 0) != 1 && -z $(cf RU_GENERATION) && $existing == 0 && ${RU_ENABLE:-1} == 1 ]]; then
     # В подоболочке: ru_enable завершается через die, а ссылки клиентов нужно показать в любом случае.
     ( ru_enable ) || warn "Списки не активированы: пока весь трафик идёт через TrustTunnel. Повторите: hyt ru enable"
     conf_load
@@ -427,7 +464,9 @@ gw_renew() {
   if [[ $(cf HY_CERT_MODE) == certbot ]]; then
     "$(certbot_bin)" renew --cert-name "$(cf HY_HOST)" --quiet || return 1
   fi
-  gw_apply
+  if [[ $(cf HY_CERT_MODE) == teleport ]]; then hy_tp_sync
+  elif hy_cert_config_matches "$(cf HY_CERT)" "$(cf HY_KEY)" && hy_cert_check "$(cf HY_HOST)" "$(cf HY_CERT)" "$(cf HY_KEY)" 2>/dev/null; then ok "Сертификат не изменился"
+  else gw_apply; fi
 }
 gw_status() {
   kv "Вход" "$(cf HY_HOST):$(cf HY_PORT)/UDP · $(cf HY_MODE)"
@@ -456,7 +495,13 @@ self_update() {
   sum=$(sha256sum "$tmp/hyt.sh")
   if [[ ${sum%% *} != "$expected" || $(sed -n 's/^SELF_VERSION=//p' "$tmp/hyt.sh") != "$ver" ]] || ! bash -n "$tmp/hyt.sh"; then rm -rf "$tmp"; return 1; fi
   cp -a "$BIN" "$tmp/old" && install -m 755 "$tmp/hyt.sh" "$BIN.new" && mv -f "$BIN.new" "$BIN" || { rm -rf "$tmp"; return 1; }
-  if HYT_INHERITED_LOCK=1 "$BIN" apply; then rm -rf "$tmp"; SELF_UPDATED=1; ok "Обновлено: $ver"; return 0; fi
+  if ! hy_installed || { [[ $(role) == gateway ]] && ! systemctl is-active --quiet sing-box; }; then
+    rm -rf "$tmp"; SELF_UPDATED=1; ok "Обновлено: $ver · продолжите install или enable"; return 0
+  fi
+  if HYT_INHERITED_LOCK=1 "$BIN" apply; then
+    if [[ $(role) == gateway ]] && systemctl is-active --quiet hyt-cert.timer; then systemctl restart hyt-cert.timer || warn "Проверьте hyt-cert.timer"; fi
+    rm -rf "$tmp"; SELF_UPDATED=1; ok "Обновлено: $ver"; return 0
+  fi
   if install -m 755 "$tmp/old" "$BIN.new" && mv -f "$BIN.new" "$BIN" && py_install && conf_load && role_apply; then
     rm -rf "$tmp"; warn "Обновление не применилось, откат подтверждён"
   else warn "Откат не подтверждён; резервная копия $tmp"; fi
@@ -473,7 +518,9 @@ hyt_usage() {
   cat <<EOF
 hyt $SELF_VERSION · Hysteria2 + TrustTunnel
   install [server|gateway]   установка на свободном VPS
-  status | apply | update | components | version
+  menu | status | apply | update | components | version | logs | speedtest | doctor
+  cert [status|select|renew]   сертификаты и источник Teleport
+  dns [remote|direct]          настройки DNS
   server: add NAME | del NAME | users | key NAME | link NAME
   gateway: add NAME | del NAME | list | show NAME | qr NAME
            obfs salamander|none | hop [A-B|off] | endpoint | repin | ru status|update|enable|disable
@@ -483,7 +530,12 @@ EOF
 }
 need_role() { [[ $(role) == "$1" ]] || die "Команда для роли $1"; }
 main() {
-  local cmd=${1:-install} r=${2:-}
+  local cmd=${1:-} r=${2:-}
+  conf_load
+  if [[ -z $cmd ]]; then
+    if [[ $(cf EDITION) == hyt ]] && hy_installed; then cmd=menu; else cmd=install; fi
+  fi
+  if [[ $cmd == menu && ! -t 0 ]]; then hyt_usage; return 0; fi
   [[ $cmd == version || $cmd == --version ]] && { echo "hyt $SELF_VERSION"; return; }
   [[ $cmd == help || $cmd == --help || $cmd == -h ]] && { hyt_usage; return; }
   [[ $EUID == 0 ]] || die "Нужны права root"
@@ -514,10 +566,12 @@ main() {
   if [[ $cmd == install ]]; then
     [[ -d /run/systemd/system ]] || die "Требуется systemd"
     [[ -n $PM ]] || die "Требуется Debian/Ubuntu или Rocky Linux"
+    hy_welcome
     pkg_install python3 ca-certificates || die "Не удалось установить базовые зависимости"
     command -v curl >/dev/null || pkg_install curl || die "Не удалось установить curl"
     if [[ -z $(role) ]]; then
-      choose r "Роль VPS" server "server|TrustTunnel сервер за рубежом|" "gateway|Hysteria2 шлюз|"
+      choose r "Роль VPS" server "server|TrustTunnel сервер за рубежом|устанавливается первым" "gateway|Hysteria2 шлюз|устанавливается вторым" "exit|Выход|"
+      [[ $r != exit ]] || return 0
       [[ $r == server || $r == gateway ]] || die "Неверная роль"
       conf_set EDITION hyt ROLE "$r" || die "Не удалось сохранить роль"
     elif [[ -n $r && $r != "$(role)" ]]; then die "Смена роли не поддерживается"; fi
@@ -525,13 +579,25 @@ main() {
   fi
   py_install || die "Не удалось установить Python-модуль"
   conf_load
-  if [[ $(role) == gateway && $cmd != install && $cmd != enable && $cmd != disable && $cmd != status && $cmd != list && $cmd != show && $cmd != qr && $cmd != help ]]; then
+  if [[ $cmd == menu ]]; then
+    flock -u 9; exec 9>&-
+    hy_menu; return
+  fi
+  if [[ $(role) == gateway && $cmd != install && $cmd != enable && $cmd != disable && $cmd != status && $cmd != list && $cmd != show && $cmd != qr && $cmd != help && $cmd != cert && $cmd != update && $cmd != logs && $cmd != doctor && $cmd != notify ]]; then
     systemctl is-active --quiet sing-box || die "Шлюз остановлен; сначала hyt enable"
   fi
   [[ $(role) != gateway ]] || hy_set_optional "$cmd" "$r"
   case $cmd in
     install) if [[ $(role) == server ]]; then srv_install; else gw_install; fi ;;
     status) if [[ $(role) == server ]]; then srv_status; else gw_status; fi ;;
+    cert) hy_cert_cmd "$r" ;;
+    dns) if [[ $(role) == server ]]; then s_dns; else hy_dns_cmd "$r"; fi ;;
+    passwd) need_role server; u_pass "$r" ;;
+    logs) tail -n 60 "$LOG" ;;
+    speedtest) hy_speedtest ;;
+    doctor) hy_diagnostics ;;
+    notify) need_role gateway; tg_setup ;;
+    settings) need_role server; srv_settings_menu ;;
     apply) role_apply ;;
     update) self_update ;;
     components) if [[ $(role) == server ]]; then srv_update; else gw_update_client && gw_update_singbox; fi ;;
@@ -552,7 +618,10 @@ main() {
       case ${r:-status} in
         status) ru_status ;; update) ru_update ;; enable) ru_enable ;; disable) ru_disable ;;
         add-direct) ru_exc_add direct "${3:-}" ;; add-proxy) ru_exc_add proxy "${3:-}" ;;
-        del) ru_exc_del "${3:-}" ;; exceptions) ru_exc_list ;; *) die "Неизвестная команда ru" ;;
+        del) ru_exc_del "${3:-}" ;; exceptions) ru_exc_list ;;
+        suffix|geoip) [[ ${3:-} == 0 || ${3:-} == 1 ]] || die "Укажите 0 или 1"
+          if [[ $r == suffix ]]; then gw_set RU_SUFFIX "$3"; else gw_set RU_GEOIP "$3"; fi ;;
+        *) die "Неизвестная команда ru" ;;
       esac ;;
     watchdog) need_role gateway; watchdog ;;
     renew) need_role gateway; gw_renew ;;
