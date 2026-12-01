@@ -6,11 +6,11 @@ hy_tp_stage() (
   umask 077
   local host=$1 source=$2 base="$ETC/hyt-certs" stage
   [[ $source == /* && -f $source && ! -L $source && $(stat -c %u "$source") == 0 ]] || { err "Не найден защищённый файл ACME Teleport"; exit 1; }
-  install -d -m 700 "$base"
-  stage=$(mktemp -d "$base/gen-XXXXXXXX")
+  install -d -m 700 "$base" || exit 1
+  stage=$(mktemp -d "$base/gen-XXXXXXXX") || exit 1
   trap 'rm -rf -- "$stage"' EXIT
   # Read once: the cache may be atomically replaced by Teleport during renewal.
-  python3 -I - "$source" "$stage/cache" <<'PY'
+  python3 -I - "$source" "$stage/cache" <<'PY' || exit 1
 import os,stat,sys
 fd=os.open(sys.argv[1],os.O_RDONLY|os.O_NOFOLLOW)
 with os.fdopen(fd,"rb") as f:
@@ -21,11 +21,11 @@ with os.fdopen(fd,"rb") as f:
     if not data or len(data)>1048576: raise SystemExit("Invalid ACME cache size")
 with open(sys.argv[2],"xb") as f: f.write(data)
 PY
-  awk '/^-----BEGIN CERTIFICATE-----$/,/^-----END CERTIFICATE-----$/' "$stage/cache" >"$stage/fullchain.pem"
-  openssl pkey -in "$stage/cache" -passin pass: -out "$stage/privkey.pem" 2>/dev/null
-  rm -f "$stage/cache"
-  chmod 600 "$stage/fullchain.pem" "$stage/privkey.pem"
-  hy_cert_check "$host" "$stage/fullchain.pem" "$stage/privkey.pem" >&2
+  awk '/^-----BEGIN CERTIFICATE-----$/,/^-----END CERTIFICATE-----$/' "$stage/cache" >"$stage/fullchain.pem" || exit 1
+  openssl pkey -in "$stage/cache" -passin pass: -out "$stage/privkey.pem" 2>/dev/null || exit 1
+  rm -f "$stage/cache" || exit 1
+  chmod 600 "$stage/fullchain.pem" "$stage/privkey.pem" || exit 1
+  hy_cert_check "$host" "$stage/fullchain.pem" "$stage/privkey.pem" >&2 || exit 1
   trap - EXIT
   printf '%s\n' "$stage"
 )
@@ -38,7 +38,9 @@ hy_tp_sync() {
   fi
   oldcert=$(cf HY_CERT); oldkey=$(cf HY_KEY)
   if files_equal "$stage/fullchain.pem" "$oldcert" && files_equal "$stage/privkey.pem" "$oldkey"; then
-    rm -rf -- "$stage"; ok "Сертификат Teleport не изменился"; return 0
+    rm -rf -- "$stage"
+    if hy_cert_config_matches "$oldcert" "$oldkey"; then ok "Сертификат Teleport не изменился"; return 0; fi
+    HY_TUNNEL_OPTIONAL=1; gw_apply; return
   fi
   # Generation paths are switched through the existing rollback-aware settings transaction.
   HY_TUNNEL_OPTIONAL=1
@@ -113,4 +115,17 @@ hy_cert_cmd() {
     renew) systemctl is-active --quiet sing-box || { err "Шлюз остановлен"; return 1; }; gw_renew ;;
     *) err "cert status|select|renew"; return 1 ;;
   esac
+}
+
+hy_cert_config_matches() {
+  python3 -I - "$HY_CONFIG" "$1" "$2" <<'PY'
+import json,sys
+try:
+    with open(sys.argv[1]) as f: cfg=json.load(f)
+    tls=next(x["tls"] for x in cfg["inbounds"] if x.get("tag")=="hy2-in")
+    with open(sys.argv[2]) as c,open(sys.argv[3]) as k:
+        sys.exit(0 if tls["certificate"]==c.read().splitlines() and tls["key"]==k.read().splitlines() else 1)
+except (OSError,ValueError,KeyError,StopIteration,TypeError):
+    sys.exit(1)
+PY
 }

@@ -157,7 +157,10 @@ def hy_decode_deeplink(uri):
                 version,end=varint(raw,0)
                 if end!=len(raw): raise ValueError()
             elif tag==2: ep["addresses"].append(raw.decode("utf-8"))
-            elif tag in strings: ep[strings[tag]]=raw.decode("utf-8")
+            elif tag in strings:
+                value=raw.decode("utf-8")
+                if any(ord(ch)<32 or ord(ch)==127 for ch in value): raise ValueError()
+                ep[strings[tag]]=value
             elif tag in (4,7,10):
                 if raw not in (b"\x00",b"\x01"): raise ValueError()
                 if tag!=4: ep[{7:"skip_verification",10:"anti_dpi"}[tag]]=raw==b"\x01"

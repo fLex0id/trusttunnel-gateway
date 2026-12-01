@@ -376,7 +376,8 @@ gw_install() {
   # Без терминала неверный диапазон — ошибка, а не молчаливое выключение.
   if [[ -n $hop && ! -t 0 ]] && ! v_hop "$hop"; then die "$(hy_hop_help)"; fi
   ask host "Домен Hysteria2-шлюза" "" "" "Требуется FQDN" v_domain
-  host=$(norm_domain "$host")
+  v_domain "$host" || die "Некорректный FQDN"
+  host=$(norm_domain "$host") || die "Некорректный FQDN"
   ask port "UDP-порт (443 зарезервирован)" 4433 "" "Допустимый порт кроме 443" hy_valid_port
   hy_valid_port "$port" || die "Порт 443 запрещён"
   port=$((10#$port))
@@ -398,7 +399,7 @@ gw_install() {
   section "3. Сервер TrustTunnel" "Используйте готовый зарубежный сервер, tt или hyt."
   # Конфиг sing-box есть только после успешного запуска. Пока его нет, сохранённый ключ можно заменить.
   if [[ -f $ETC/endpoint.json && -f $HY_CONFIG ]]; then
-    [[ -z ${TT_KEY:-} ]] || die "Для смены сервера используйте hyt endpoint"
+    [[ -z ${TT_KEY:-}${TT_HOST:-} ]] || die "Для смены сервера используйте hyt endpoint"
   elif [[ -f $ETC/endpoint.json && -z ${TT_KEY:-}${TT_HOST:-} ]] && yesno "Оставить сохранённый сервер TrustTunnel ($(ep_info))?" y; then
     ok "Сервер: $(ep_info)"
   else hy_import || die "Некорректный ключ"; fi
@@ -429,12 +430,23 @@ gw_install() {
   if [[ -z ${RU_DNS:-} && $existing == 0 && -z $(cf RU_DNS) && ${RU_ENABLE:-1} == 1 && -t 0 ]]; then
     RU_DNS=yandex-doh; RU_DNS_CUSTOM=; dns_explain_ru; pick_ru_dns
   else RU_DNS=${RU_DNS:-$(cf RU_DNS yandex-doh)}; RU_DNS_CUSTOM=${RU_DNS_CUSTOM:-$(cf RU_DNS_CUSTOM)}; fi
+  local install_backup=''
+  if (( existing )); then
+    install_backup=$(mktemp -d) || die "Не удалось создать резервную копию"
+    snapshot_files "$install_backup" "$ETC" tt.conf || die "Не удалось сохранить прежние настройки"
+  fi
   conf_set ROLE gateway HY_HOST "$host" HY_PORT "$port" HY_MODE "$mode" HY_CERT "$cert" HY_KEY "$key" HY_CERT_MODE "$cmode" HY_TP_SOURCE "$tp_source" PIN_MODE pin DOH "$DOH" DOH_URL "$DOH_URL" RU_DNS "$RU_DNS" RU_DNS_CUSTOM "$RU_DNS_CUSTOM" HY_HOP "$hop" RU_DIRECT "$(cf RU_DIRECT 0)" RU_GUARD "$(cf RU_GUARD 1)" RU_GEOIP "$(cf RU_GEOIP 0)" RU_SUFFIX "$(cf RU_SUFFIX 1)" UDP_MODE "$(cf UDP_MODE tunnel)" LOG_LEVEL "$(cf LOG_LEVEL warn)" || die "Не удалось сохранить настройки"
   # shellcheck disable=SC2086
   py hy init $names || die "Не удалось создать клиентов"
   systemctl is-active --quiet sing-box || { if [[ -f $HY_CONFIG ]]; then systemctl start trusttunnel-client sing-box || die "Не удалось возобновить службы"; fi; }
   section "7. Запуск и проверка"
-  gw_apply || die "Шлюз не запустился; журнал $LOG. После исправления запустите install снова"
+  if ! gw_apply; then
+    if [[ -n $install_backup ]]; then
+      if restore_files "$install_backup" "$ETC" tt.conf && conf_load && gw_apply; then rm -rf "$install_backup"; else warn "Проверьте откат настроек: $install_backup"; fi
+    fi
+    die "Шлюз не запустился; журнал $LOG. После исправления запустите install снова"
+  fi
+  [[ -z $install_backup ]] || rm -rf "$install_backup"
   fw_open "$port/udp" || { systemctl stop sing-box; die "Не удалось открыть UDP/$port"; }
   systemctl enable --now tt-watchdog.timer hyt-cert.timer || die "Таймеры не запустились"
   # Только первое включение: после «hyt ru disable» повторный install его не отменяет.
@@ -452,7 +464,9 @@ gw_renew() {
   if [[ $(cf HY_CERT_MODE) == certbot ]]; then
     "$(certbot_bin)" renew --cert-name "$(cf HY_HOST)" --quiet || return 1
   fi
-  if [[ $(cf HY_CERT_MODE) == teleport ]]; then hy_tp_sync; else gw_apply; fi
+  if [[ $(cf HY_CERT_MODE) == teleport ]]; then hy_tp_sync
+  elif hy_cert_config_matches "$(cf HY_CERT)" "$(cf HY_KEY)" && hy_cert_check "$(cf HY_HOST)" "$(cf HY_CERT)" "$(cf HY_KEY)" 2>/dev/null; then ok "Сертификат не изменился"
+  else gw_apply; fi
 }
 gw_status() {
   kv "Вход" "$(cf HY_HOST):$(cf HY_PORT)/UDP · $(cf HY_MODE)"
@@ -484,7 +498,10 @@ self_update() {
   if ! hy_installed; then
     rm -rf "$tmp"; SELF_UPDATED=1; ok "Обновлено: $ver · продолжите hyt install"; return 0
   fi
-  if HYT_INHERITED_LOCK=1 "$BIN" apply; then rm -rf "$tmp"; SELF_UPDATED=1; ok "Обновлено: $ver"; return 0; fi
+  if HYT_INHERITED_LOCK=1 "$BIN" apply; then
+    if [[ $(role) == gateway ]] && systemctl is-active --quiet hyt-cert.timer; then systemctl restart hyt-cert.timer || warn "Проверьте hyt-cert.timer"; fi
+    rm -rf "$tmp"; SELF_UPDATED=1; ok "Обновлено: $ver"; return 0
+  fi
   if install -m 755 "$tmp/old" "$BIN.new" && mv -f "$BIN.new" "$BIN" && py_install && conf_load && role_apply; then
     rm -rf "$tmp"; warn "Обновление не применилось, откат подтверждён"
   else warn "Откат не подтверждён; резервная копия $tmp"; fi
