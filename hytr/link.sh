@@ -264,6 +264,7 @@ hytr_client_prepare() {
 hytr_link_prepare() {
   local action=$1 mode= obfs= ip= outer_port= tt_port= code= r
   [[ $EUID == 0 ]] || die "Нужны права root"
+  hytr_install_start
   [[ ! -e $CONF && ! -e $HYTR_LINK && ! -e /etc/rp && ! -e /usr/local/sbin/rp && ! -e /usr/local/sbin/hytr && ! -e /usr/local/sbin/hyt && ! -e /usr/local/sbin/tt && ! -e /usr/local/sbin/tt-hy2 && ! -e /usr/local/sbin/tt-ovpn && ! -e /etc/sing-box/config.json && ! -e $TT_DIR && ! -e $TTC_DIR ]] || die "Требуется чистый VPS (Teleport допускается)"
   [[ -d /run/systemd/system ]] || die "Требуется systemd"
   exec 8>/run/hytr-link-setup.lock
@@ -272,13 +273,18 @@ hytr_link_prepare() {
   os_detect
   [[ -n $PM ]] || die "Нужен apt или dnf"
   install -d -m 700 "$ETC" && install -d -m 755 "$STATE" && touch "$LOG" && chmod 600 "$LOG" || die "Каталоги"
+  section "Подготовка системы" "Проверка базовых зависимостей."
   pkg_install python3 ca-certificates curl util-linux || die "Базовые зависимости"
   if [[ $action == join ]]; then
-    IFS= read -r -s -p "Pairing code (H2-...): " code || return 1; echo
+    section "Сопряжение серверов" "Введите код H2-..., полученный на первом VPS. Это не ключ TrustTunnel."
+    IFS= read -r -s -p "Код сопряжения (H2-...): " code || return 1; echo
     printf '%s' "$code" | python3 -c "$(hytr_link_python)" inspect >/dev/null || die "Неверный код"
     outer_port=0
   else
     mode=$action
+    hytr_install_intro "$mode" "$(if [[ $mode == reverse-hy2 ]]; then echo "VPS-1 — подготовка транспорта"; else echo "VPS-2 — подготовка транспорта"; fi)"
+    HYTR_INTRO_SHOWN=1
+    section "Параметры межсерверного транспорта"
     choose obfs "Межсерверная обфускация" none "none|Без обфускации|" "salamander|Salamander|"
     ask ip "Публичный IPv4 этого VPS" "$(public_ip)" '^[0-9.]+$' "IPv4"
     ask outer_port "UDP-порт межсерверного транспорта" 4444 "" "1024-65535, исключая системные и внутренние порты HYTR" hytr_outer_port
@@ -286,6 +292,7 @@ hytr_link_prepare() {
     ask tt_port "Порт TrustTunnel на VPS-2 (TCP + UDP)" 8443 "" "Свободный порт, кроме 22/80/443/8008/1987/51820/51821 и порта транспорта" hytr_inner_port
     tt_port=$((10#$tt_port))
   fi
+  section "Подготовка компонентов транспорта"
   hytr_link_pkgs || die "Компоненты HYTR не установлены"
   hytr_link_preflight "$outer_port" || die "Конфликт портов, сети 10.77.0.0/30 или существующего WG"
   if [[ $action == join ]]; then
@@ -295,16 +302,22 @@ hytr_link_prepare() {
     python3 -c "$(hytr_link_python)" listen "$mode" "$obfs" "$ip" "$outer_port" "$tt_port" || die "Не удалось создать конфигурацию"
   fi
   r=$(hytr_link_get role) && mode=$(hytr_link_get mode) && tt_port=$(hytr_link_get tt_port) || die "Метаданные"
+  if [[ $action == join ]]; then
+    hytr_install_intro "$mode" "$(if [[ $r == server ]]; then echo "VPS-2 — второй сервер"; else echo "VPS-1 — второй сервер"; fi)"
+    HYTR_INTRO_SHOWN=1
+  fi
   if [[ ! ${BASH_SOURCE[0]} -ef $BIN ]]; then install -m 755 "${BASH_SOURCE[0]}" "$BIN.new" && mv -f "$BIN.new" "$BIN" || die "Установка команды"; fi
   conf_set EDITION hytr ROLE "$r" LINK_SCHEMA 2 LINK_MODE "$mode" LINK_TT_PORT "$tt_port" || die "Сохранение параметров"
-  hytr_link_apply || die "Транспорт не запущен. Для повторной попытки: hytr install"
+  section "Запуск межсерверного транспорта"
+  hytr_link_apply >>"$LOG" 2>&1 || die "Транспорт не запущен. Для повторной попытки: hytr install"
+  hytr_event OK "Службы транспорта запущены"
   ok "Службы транспорта запущены; сквозная связь ещё не подтверждена."
-  if [[ $action != join ]]; then hytr_code; note "Второй VPS: пункт 4 или bash hytr.sh join"; fi
+  if [[ $action != join ]]; then hytr_code; note "На втором VPS выберите пункт 4 или выполните bash hytr.sh join"; fi
   exec 8>&-
   if [[ $r == server || $action == join ]]; then
     hytr_original_main install "$r"
   else
-    note "После установки VPS-2: hytr install (полный мастер HYT)."
+    hytr_install_memo pairing
   fi
 }
 main() {
@@ -323,12 +336,7 @@ main() {
   if [[ $cmd == install || ( -z $cmd && -t 0 && -t 1 ) ]]; then
     [[ $EUID == 0 ]] || die "Нужны права root"
     if [[ -t 0 && -z ${2:-} ]]; then
-      banner "Hysteria2 + TrustTunnel + Reverse" "HYTR $SELF_VERSION · experimental"
-      mi 1 "Direct TrustTunnel" "HYT: VPS-2 first"
-      mi 2 "Reverse interserver link" "VPS-1 first"
-      mi 3 "Direct interserver link" "VPS-2 first"
-      mi 4 "Join by pairing code" "second VPS"
-      mi 0 "Exit"
+      hytr_initial_menu
       mpick c
       case $c in
         1|"") hytr_original_main install;;
