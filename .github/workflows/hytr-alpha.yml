@@ -76,7 +76,17 @@ jobs:
         run: |
           set -euxo pipefail
           ./scripts/bootstrap_conan_deps.py
-          make PRESET=clang-relwithdebinfo SKIP_BOOTSTRAP=1 NPROC=2 build_trusttunnel_client
+          # Keep the native Clang/Conan ABI; link only the LLVM C++ runtimes statically.
+          # CMake appends CXX_STANDARD_LIBRARIES after the target and transitive libraries.
+          libcxx="$(clang++ -print-file-name=libc++.a)"
+          libcxxabi="$(clang++ -print-file-name=libc++abi.a)"
+          test -f "$libcxx" && test -f "$libcxxabi"
+          libcxx="$(realpath "$libcxx")"
+          libcxxabi="$(realpath "$libcxxabi")"
+          cmake --preset clang-relwithdebinfo \
+            -DCMAKE_EXE_LINKER_FLAGS=-nostdlib++ \
+            "-DCMAKE_CXX_STANDARD_LIBRARIES=-Wl,--start-group $libcxx $libcxxabi -Wl,--end-group -lm"
+          cmake --build cmake-build-clang-relwithdebinfo --target trusttunnel_client -j2
           cmake --build cmake-build-clang-relwithdebinfo --target test_trusttunnel_config -j2
           # GoogleTest discovery registers suite.case names, not the executable name.
           config_test_regex='^TrustTunnel(ConfigTest|ExportTest|ConfigParseTest)[.]'
@@ -89,7 +99,23 @@ jobs:
           install -m 755 cmake-build-clang-relwithdebinfo/trusttunnel/trusttunnel_client "$RUNNER_TEMP/hytr-client/$name"
           "$RUNNER_TEMP/hytr-client/$name" --version
           (cd "$RUNNER_TEMP/hytr-client"; sha256sum "$name" > "$name.sha256"; cp "$GITHUB_WORKSPACE/upstream/LICENSE" LICENSE)
-          ldd "$RUNNER_TEMP/hytr-client/$name" || true
+          # A portable candidate must not depend on LLVM runtime shared objects.
+          readelf -d "$RUNNER_TEMP/hytr-client/$name" | tee "$RUNNER_TEMP/hytr-needed.txt"
+          if grep -E 'NEEDED.*\[(libc\+\+|libc\+\+abi|libunwind|libstdc\+\+)\.so' "$RUNNER_TEMP/hytr-needed.txt"; then
+            echo "Unexpected C++ shared runtime dependency" >&2
+            exit 1
+          fi
+          ldd "$RUNNER_TEMP/hytr-client/$name" | tee "$RUNNER_TEMP/hytr-ldd.txt"
+          if grep -E 'not found|libc\+\+|libstdc\+\+|libunwind' "$RUNNER_TEMP/hytr-ldd.txt"; then exit 1; fi
+      - name: Rocky Linux 10 runtime smoke test (no extra libraries)
+        run: |
+          set -euxo pipefail
+          name=trusttunnel_client-hytr-1.3.0-r1-${{ matrix.arch }}
+          docker pull rockylinux/rockylinux:10
+          docker run --rm --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges \
+            -v "$RUNNER_TEMP/hytr-client:/candidate:ro" \
+            rockylinux/rockylinux:10 /bin/sh -ec 'cat /etc/os-release; /candidate/"$1" --version' check "$name"
       - uses: actions/upload-artifact@v4
         with:
           name: hytr-patched-client-${{ matrix.arch }}
@@ -155,14 +181,6 @@ jobs:
         with:
           name: hytr-patched-client-x86_64
           path: ${{ runner.temp }}/patched
-      - name: Install runtime dependencies for native test build
-        if: matrix.mode == 'link'
-        run: |
-          set -euxo pipefail
-          curl -fsSLo "$RUNNER_TEMP/llvm.sh" https://apt.llvm.org/llvm.sh
-          chmod 755 "$RUNNER_TEMP/llvm.sh"
-          sudo "$RUNNER_TEMP/llvm.sh" 21
-          sudo apt-get install -y libc++-21-dev libclang-rt-21-dev
       - name: Select patched binary for link tests only
         if: matrix.mode == 'link'
         run: |
