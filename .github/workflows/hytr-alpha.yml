@@ -5,7 +5,7 @@ on:
     paths: ['hytr/**', '.github/workflows/hytr-alpha.yml']
   workflow_dispatch:
 permissions:
-  contents: read
+  contents: write
 jobs:
   preflight:
     runs-on: ubuntu-latest
@@ -26,3 +26,16 @@ jobs:
         with:
           name: hytr-alpha
           path: dist/hytr.sh
+      - name: Publish checked autonomous alpha to development branch only
+        if: github.event_name == 'push' && github.ref == 'refs/heads/hytr-dev'
+        run: |
+          set -euo pipefail
+          install -m 755 dist/hytr.sh hytr/hytr.sh
+          (cd hytr && sha256sum hytr.sh > hytr.sh.sha256 && sha256sum -c hytr.sh.sha256)
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add hytr/hytr.sh hytr/hytr.sh.sha256
+          if ! git diff --cached --quiet; then
+            git commit -m "Publish checked HYTR 0.1.0-alpha.1 [skip ci]"
+            git push origin HEAD:refs/heads/hytr-dev
+          fi
