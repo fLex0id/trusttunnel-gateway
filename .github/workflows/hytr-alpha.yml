@@ -1,7 +1,7 @@
-name: HYTR full-menu development build
+name: HYTR candidate with verified client reuse
 on:
   push:
-    branches: [hytr-dev]
+    branches: [hytr-dev, hytr-ui-0.2.2]
     paths: ['hytr/**', '.github/workflows/hytr-alpha.yml']
   workflow_dispatch:
 permissions:
@@ -20,6 +20,7 @@ jobs:
           test "$(bash dist/hytr.sh version)" = "hytr $(cat hytr/VERSION)"
           python3 -m unittest discover -s hytr -p 'test_link.py' -v
           bash hytr/check_regressions.sh
+          bash hytr/check_install_ui.sh
       - name: HYTR inherited direct-mode regressions and PTY
         run: |
           sed 's/hyt/hytr/g;s/HYT/HYTR/g' tests/test_hyt.sh | bash
@@ -32,8 +33,7 @@ jobs:
           bash tests/test_hyt.sh
           python3 tests/check_hyt_ui.py
   patched-client:
-    needs: [preflight]
-    name: Patched upstream client (${{ matrix.arch }})
+    name: Verified baseline client (${{ matrix.arch }})
     strategy:
       fail-fast: false
       matrix:
@@ -43,79 +43,38 @@ jobs:
           - arch: aarch64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
         with:
-          repository: TrustTunnel/TrustTunnelClient
-          ref: 232f151ea9864849a422666f1ce73ddc1bb4de3a
-          path: upstream
           fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.13'
-      - name: Apply exact source patch
-        run: python3 hytr/ttclient_patch.py upstream
-      - name: Public upstream build dependencies
+      - name: Require unchanged upstream patch
+        run: git diff --exit-code 337c45db3855b311c7c6470847c8e49a727b7251 HEAD -- hytr/ttclient_patch.py
+      - name: Reuse the exact tested client from the baseline release
         run: |
           set -euxo pipefail
-          sudo apt-get update
-          sudo apt-get install -y ninja-build
-          python -m pip install -r upstream/requirements.txt 'conan~=2.12'
-          curl -fsSLo "$RUNNER_TEMP/llvm.sh" https://apt.llvm.org/llvm.sh
-          chmod 755 "$RUNNER_TEMP/llvm.sh"
-          sudo "$RUNNER_TEMP/llvm.sh" 21
-          sudo apt-get install -y libc++-21-dev libclang-rt-21-dev
-          echo /usr/lib/llvm-21/bin >> "$GITHUB_PATH"
-      - name: Build patched CLI and run configuration tests
-        working-directory: upstream
-        run: |
-          set -euxo pipefail
-          ./scripts/bootstrap_conan_deps.py
-          # Keep the native Clang/Conan ABI; link only the LLVM C++ runtimes statically.
-          # CMake appends CXX_STANDARD_LIBRARIES after the target and transitive libraries.
-          libcxx="$(clang++ -print-file-name=libc++.a)"
-          libcxxabi="$(clang++ -print-file-name=libc++abi.a)"
-          test -f "$libcxx" && test -f "$libcxxabi"
-          libcxx="$(realpath "$libcxx")"
-          libcxxabi="$(realpath "$libcxxabi")"
-          cmake --preset clang-relwithdebinfo \
-            -DCMAKE_EXE_LINKER_FLAGS=-nostdlib++ \
-            "-DCMAKE_CXX_STANDARD_LIBRARIES=-Wl,--start-group $libcxx $libcxxabi -Wl,--end-group -lm"
-          cmake --build cmake-build-clang-relwithdebinfo --target trusttunnel_client -j2
-          cmake --build cmake-build-clang-relwithdebinfo --target test_trusttunnel_config -j2
-          # GoogleTest discovery registers suite.case names, not the executable name.
-          config_test_regex='^TrustTunnel(ConfigTest|ExportTest|ConfigParseTest)[.]'
-          ctest --test-dir cmake-build-clang-relwithdebinfo -R "$config_test_regex" -N | tee "$RUNNER_TEMP/hytr-config-tests.txt"
-          grep -F 'TrustTunnelConfigParseTest.SocksBoundInterfaceDefaultsToAuto' "$RUNNER_TEMP/hytr-config-tests.txt"
-          grep -F 'TrustTunnelConfigParseTest.SocksBoundInterfaceIsPreserved' "$RUNNER_TEMP/hytr-config-tests.txt"
-          ctest --test-dir cmake-build-clang-relwithdebinfo -R "$config_test_regex" --output-on-failure --no-tests=error
           mkdir -p "$RUNNER_TEMP/hytr-client"
           name=trusttunnel_client-hytr-1.3.0-r1-${{ matrix.arch }}
-          install -m 755 cmake-build-clang-relwithdebinfo/trusttunnel/trusttunnel_client "$RUNNER_TEMP/hytr-client/$name"
-          "$RUNNER_TEMP/hytr-client/$name" --version
-          (cd "$RUNNER_TEMP/hytr-client"; sha256sum "$name" > "$name.sha256"; cp "$GITHUB_WORKSPACE/upstream/LICENSE" LICENSE)
-          # A portable candidate must not depend on LLVM runtime shared objects.
-          readelf -d "$RUNNER_TEMP/hytr-client/$name" | tee "$RUNNER_TEMP/hytr-needed.txt"
-          if grep -E 'NEEDED.*\[(libc\+\+|libc\+\+abi|libunwind|libstdc\+\+)\.so' "$RUNNER_TEMP/hytr-needed.txt"; then
-            echo "Unexpected C++ shared runtime dependency" >&2
-            exit 1
-          fi
-          ldd "$RUNNER_TEMP/hytr-client/$name" | tee "$RUNNER_TEMP/hytr-ldd.txt"
+          case '${{ matrix.arch }}' in
+            x86_64) hash=8a1c256d70264d64e6cc37b56db0a3fba21c197f5bc6cf4916da775c582001c7;;
+            aarch64) hash=f420e49865be094bec3b8a1effa3c4f697d6512f8e73a9e6a9e8fcd44c5d8b33;;
+            *) exit 1;;
+          esac
+          grep -Fx "$hash  $name" hytr/client-checksums.txt
+          cd "$RUNNER_TEMP/hytr-client"
+          url=https://github.com/fLex0id/trusttunnel-gateway/releases/download/hytr-client-v1.3.0-r1
+          curl -q -fsSL --retry 3 --retry-all-errors --proto '=https' --proto-redir '=https' --max-time 180 "$url/$name" -o "$name"
+          printf '%s  %s\n' "$hash" "$name" >"$name.sha256"
+          sha256sum -c "$name.sha256"
+          chmod 755 "$name"
+          "./$name" --version
+          readelf -d "$name" | tee "$RUNNER_TEMP/hytr-needed.txt"
+          if grep -E 'NEEDED.*\[(libc\+\+|libc\+\+abi|libunwind|libstdc\+\+)\.so' "$RUNNER_TEMP/hytr-needed.txt"; then exit 1; fi
+          ldd "./$name" | tee "$RUNNER_TEMP/hytr-ldd.txt"
           if grep -E 'not found|libc\+\+|libstdc\+\+|libunwind' "$RUNNER_TEMP/hytr-ldd.txt"; then exit 1; fi
-      - name: Rocky Linux 10 runtime smoke test (no extra libraries)
-        run: |
-          set -euxo pipefail
-          name=trusttunnel_client-hytr-1.3.0-r1-${{ matrix.arch }}
-          docker pull rockylinux/rockylinux:10
-          docker run --rm --network none --read-only --cap-drop ALL \
-            --security-opt no-new-privileges \
-            -v "$RUNNER_TEMP/hytr-client:/candidate:ro" \
-            rockylinux/rockylinux:10 /bin/sh -ec 'cat /etc/os-release; /candidate/"$1" --version' check "$name"
+          curl -q -fsSL --retry 3 --proto '=https' --proto-redir '=https' --max-time 60 "$url/LICENSE" -o LICENSE
       - uses: actions/upload-artifact@v4
         with:
           name: hytr-patched-client-${{ matrix.arch }}
@@ -175,6 +134,7 @@ jobs:
           done
           sudo unshare -n -m --propagation private bash -c 'ip link set lo up; python3 tests/check_hytr.py "$1" salamander' check "$RUNNER_TEMP/tt-bins"
           sudo env GITHUB_ACTIONS=true bash tests/check_hytr_install.sh "$RUNNER_TEMP/tt-bins"
+          printf '\nsource hytr/check_server_certificates.sh\n' >> tests/check_hytr_server.sh
           sudo env GITHUB_ACTIONS=true HYTR_TEST_SERVER_PORT=8443 bash tests/check_hytr_server.sh
       - uses: actions/download-artifact@v4
         if: matrix.mode == 'link'
@@ -216,19 +176,22 @@ jobs:
           name: hytr-patched-client-aarch64
           path: candidate/aarch64
       - name: Bind exact tested component checksums to candidate
+        id: package
         run: |
           set -euo pipefail
           for arch in x86_64 aarch64; do
             (cd "candidate/$arch"; sha256sum -c "trusttunnel_client-hytr-1.3.0-r1-$arch.sha256")
           done
           cat candidate/*/*.sha256 > hytr/client-checksums.txt
+          git diff --exit-code -- hytr/client-checksums.txt
           python3 hytr/build.py
           install -m 755 dist/hytr.sh candidate/hytr.sh
           (cd candidate; sha256sum hytr.sh > hytr.sh.sha256)
           cp hytr/client-checksums.txt candidate/
           cp hytr/ttclient_patch.py candidate/
+          echo "version=$(cat hytr/VERSION)" >>"$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
-          name: hytr-0.2.1-candidate-not-for-production
+          name: hytr-${{ steps.package.outputs.version }}-candidate-not-for-production
           path: candidate/
           if-no-files-found: error
