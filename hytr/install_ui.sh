@@ -91,7 +91,8 @@ hytr_install_memo() {
       note "hytr users — пользователи; hytr key ИМЯ — ключ шлюза" ;;
   esac
   note "hytr — меню; hytr status — состояние; hytr doctor — диагностика"
-  note "hytr logs — текущий журнал; hytr cert status — сертификат"
+  note "hytr logs — текущий журнал; hytr logs install — последний журнал установки"
+  note "hytr cert status — сертификат"
   if hytr_is_link; then note "hytr transport status — состояние межсерверного транспорта"; fi
   if [[ -n $HYTR_INSTALL_LOG ]]; then note "Журнал установки: $HYTR_INSTALL_LOG"; fi
   hytr_event INFO "Этап завершён: $(role); ${1:-application}"
@@ -128,4 +129,13 @@ pkg_install() {
     err "Не удалось установить пакеты; журнал: $LOG"
   fi
   return "$rc"
+}
+
+hytr_install_log_latest() {
+  local latest
+  latest=$(find /var/log/hytr/install -maxdepth 1 -type f -name '*.log' -printf '%T@ %p\n' 2>/dev/null | sort -nr | sed -n '1p' | cut -d' ' -f2-) || true
+  [[ -n $latest && -f $latest ]] || { note "Журналов установки пока нет"; return 0; }
+  note "Журнал: $latest"
+  note "Полный файл: less $latest"
+  tail -n 120 -- "$latest"
 }
