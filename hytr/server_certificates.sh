@@ -13,7 +13,7 @@ hytr_srv_nginx() {
     END {if(!seen || skip) exit 1}'
 }
 hytr_srv_cert_dir() {
-  case $(cf CERT_CLIENT) in
+  case ${HYTR_SRV_CERT_MODE:-$(cf CERT_CLIENT)} in
     teleport|external) cf HYTR_SERVER_CERT_DIR ;;
     *) printf '%s/certs/%s\n' "$ETC" "$(srv_domain)" ;;
   esac
@@ -26,18 +26,18 @@ hytr_srv_stage_cert() (
     teleport) stage=$(hy_tp_stage "$host" "$source") || exit 1 ;;
     external)
       [[ $source == /* && $key == /* && -f $source && -f $key ]] || exit 1
-      install -d -m 700 "$ETC/hytr-certs"
-      stage=$(mktemp -d "$ETC/hytr-certs/gen-XXXXXXXX")
+      install -d -m 700 "$ETC/hytr-certs" || exit 1
+      stage=$(mktemp -d "$ETC/hytr-certs/gen-XXXXXXXX") || exit 1
       ;;
     *) exit 1 ;;
   esac
   trap 'rm -rf -- "$stage"' EXIT
   if [[ $mode == external ]]; then
-    install -m 600 "$source" "$stage/fullchain.pem"
-    install -m 600 "$key" "$stage/privkey.pem"
+    install -m 600 "$source" "$stage/fullchain.pem" || exit 1
+    install -m 600 "$key" "$stage/privkey.pem" || exit 1
   fi
-  hy_cert_check "$host" "$stage/fullchain.pem" "$stage/privkey.pem" >&2
-  if [[ -n $second ]]; then hy_cert_check "$second" "$stage/fullchain.pem" "$stage/privkey.pem" >&2; fi
+  hy_cert_check "$host" "$stage/fullchain.pem" "$stage/privkey.pem" >&2 || exit 1
+  if [[ -n $second ]]; then hy_cert_check "$second" "$stage/fullchain.pem" "$stage/privkey.pem" >&2 || exit 1; fi
   trap - EXIT
   printf '%s\n' "$stage"
 )
@@ -47,6 +47,7 @@ hytr_srv_choose_cert() {
   def=$ACME_CLIENT
   source=$(hy_tp_default "$DOMAIN")
   case $existing in teleport|external|certbot|acme) def=$existing;; esac
+  case ${ACME_CLIENT_OVERRIDE:-} in acme|certbot) def=$ACME_CLIENT_OVERRIDE;; esac
   if [[ -z $existing && -z ${ACME_CLIENT_OVERRIDE:-} && -f $source ]]; then
     # Prefer the discovered cache only if it has a valid certificate/key.
     local probe
@@ -116,3 +117,6 @@ hytr_srv_cert_label() {
     *) hytr_original_cert_label ;;
   esac
 }
+
+srv_nginx_main() { hytr_srv_nginx; }
+cert_label() { hytr_srv_cert_label; }
