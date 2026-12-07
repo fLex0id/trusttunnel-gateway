@@ -1,0 +1,57 @@
+name: Publish HYTR 0.2.2 test candidate
+on:
+  push:
+    branches: [hytr-ui-0.2.2]
+    paths: ['.github/workflows/hytr-publish-0.2.2.yml']
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: hytr-publish-candidate-12
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: '47929603582'
+      SOURCE_SHA: '69877b68fee6a7ef68f8cbc5568be79edc4a4739'
+      TAG: hytr-v0.2.2
+    steps:
+      - name: Require exact successful build
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh run view "$RUN_ID" --json headSha --jq .headSha)" = "$SOURCE_SHA"
+          test "$(gh run view "$RUN_ID" --json conclusion --jq .conclusion)" = success
+      - name: Verify the tested artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh run download "$RUN_ID" --name hytr-0.2.2-candidate-not-for-production --dir candidate
+          cd candidate
+          sha256sum -c hytr.sh.sha256
+          echo 'b5655ab81e8ca5d14dbc3ee82cba54ed5aeee1be3c8164b2092061e09f096033  hytr.sh' | sha256sum -c
+          bash -n hytr.sh
+          test "$(bash hytr.sh version)" = 'hytr 0.2.2'
+          for arch in x86_64 aarch64; do
+            name=trusttunnel_client-hytr-1.3.0-r1-$arch
+            (cd "$arch"; sha256sum -c "$name.sha256")
+            hash="$(sha256sum "$arch/$name" | cut -d' ' -f1)"
+            grep -Fx "$hash  $name" client-checksums.txt
+            grep -Fx "HYTR_TTC_HASH_${arch^^}=$hash" hytr.sh
+          done
+      - name: Publish public prerelease without changing main
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release already exists; refusing to overwrite." >&2
+            exit 1
+          fi
+          cd candidate
+          gh release create "$TAG" --target "$SOURCE_SHA" --draft --prerelease --title 'HYTR 0.2.2 test candidate' --notes "Exact tested installer from CI run $RUN_ID. All integration tests passed. Reuses original verified client binaries from hytr-client-v1.3.0-r1. Real VPS verification of this version pending. Original HYTR 0.2.1 remains unchanged." \
+            hytr.sh hytr.sh.sha256 client-checksums.txt ttclient_patch.py
+          gh release edit "$TAG" --draft=false --prerelease --latest=false
