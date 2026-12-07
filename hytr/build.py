@@ -13,6 +13,10 @@ def main():
         s=s.replace(old,new,1)
     rep("SELF_VERSION=1.2.3","SELF_VERSION="+ver)
     rep('main() {\n  local cmd=', 'hytr_original_main() {\n  local cmd=')
+    # Scope the sing-box policy positively: kernel sockets can lack a skuid,
+    # so a negative UID comparison followed by unconditional rejects is unsafe.
+    # Preserve every existing sing-box accept/reject rule in the dedicated chain.
+    rep("    meta skuid != $uid return\n    ct state established,related accept", "    meta skuid $uid jump singbox_output\n  }\n  chain singbox_output {\n    ct state established,related accept")
     # Keep the application layer, including the complete TrustTunnel server.
     rep('    elif cmd == "pin":\n        ips = []', '''    elif cmd == "pin":
         config = load_conf()
