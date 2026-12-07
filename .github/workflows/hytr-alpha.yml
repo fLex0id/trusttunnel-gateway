@@ -1,0 +1,28 @@
+name: HYTR alpha preflight
+on:
+  push:
+    branches: [hytr-dev]
+    paths: ['hytr/**', '.github/workflows/hytr-alpha.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          python3 hytr/build.py
+          bash -n dist/hytr.sh
+          test "$(bash dist/hytr.sh version)" = "hytr 0.1.0-alpha.1"
+          python3 -m py_compile hytr/link.py
+          python3 -m unittest discover -s hytr -p 'test_*.py' -v
+      - name: Original HYT regression
+        run: |
+          python3 hyt/build.py
+          bash tests/test_hyt.sh
+          python3 tests/check_hyt_ui.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hytr-alpha
+          path: dist/hytr.sh
