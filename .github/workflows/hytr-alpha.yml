@@ -17,6 +17,10 @@ jobs:
           test "$(bash dist/hytr.sh version)" = "hytr 0.1.0-alpha.1"
           python3 -m py_compile hytr/link.py
           python3 -m unittest discover -s hytr -p 'test_*.py' -v
+      - name: HYTR inherited direct-mode regressions
+        run: |
+          sed 's/hyt/hytr/g;s/HYT/HYTR/g' tests/test_hyt.sh | bash
+          bash dist/hytr.sh help
       - name: Original HYT regression
         run: |
           python3 hyt/build.py

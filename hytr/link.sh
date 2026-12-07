@@ -190,19 +190,19 @@ hytr_link_prepare() {
   install -m 755 "${BASH_SOURCE[0]}" "$BIN.new" && mv -f "$BIN.new" "$BIN" || die "Установка команды"
   conf_set EDITION hytr ROLE "$r" LINK_MODE "$mode" LINK_UUID "$(hytr_link_get uuid)" || die "Сохранение параметров"
   if ! hytr_link_apply; then die "Транспорт не запущен. Для повторной попытки: hytr install"; fi
-  ok "Транспорт настроен"
-  if [[ $action != join ]]; then hytr_code; note "На втором VPS выберите подключение по коду."; fi
-  if [[ $r == gateway ]]; then note "Когда оба узла запущены, завершите настройку клиентского шлюза: hytr install"; else note "Управление: hytr"; fi
+  printf '\nHYTR: link services started. This does not prove end-to-end connectivity.\n'
+  if [[ $action != join ]]; then hytr_code; printf 'Second VPS: select 4 (Join by pairing code), or run bash hytr.sh join.\n'; fi
+  if [[ $r == gateway ]]; then printf 'After both VPS are ready: hytr install\n'; else printf 'Management: hytr\n'; fi
 }
 hytr_exit_menu() {
   local c
   while :; do
-    cls; banner "HYTR" "$SELF_VERSION · exit · $(cf LINK_MODE)"
-    mi 1 "Состояние"; mi 2 "Перезапустить транспорт"; mi 3 "Код подключения (если слушатель)"; mi 4 "Журнал"
-    mi 5 "Остановить"; mi 6 "Запустить / восстановить"; mi 7 "Версия компонентов"; mi 0 "Выход"; mpick c
+    cls; printf '\nHYTR %s | exit | %s\n--------------------------------------------------\n' "$SELF_VERSION" "$(cf LINK_MODE)"
+    printf '1. Status\n2. Restart link\n3. Pairing code (listener only)\n4. Logs\n5. Stop\n6. Start / recover\n7. Component versions\n0. Exit\n'
+    IFS= read -r -p "Select: " c || return 0
     case $c in
       1) "$BIN" status;; 2) "$BIN" restart-link;; 3) "$BIN" code;; 4) "$BIN" logs;;
-      5) yesno "Остановить выход?" n && "$BIN" disable;; 6) "$BIN" enable;; 7) "$BIN" components;;
+      5) IFS= read -r -p "Stop egress? [y/N] " c; [[ $c != y && $c != Y ]] || "$BIN" disable;; 6) "$BIN" enable;; 7) "$BIN" components;;
       0|q|Q|"") return 0;; *) warn "Неизвестный пункт";;
     esac
     pause
@@ -239,12 +239,17 @@ main() {
     hytr_original_main "$@"; return
   fi
   if [[ -e $CONF || -e /usr/local/sbin/hyt || -e /etc/rp || -e /usr/local/sbin/rp || -e $HYTR_LINK ]]; then die "Обнаружена существующая установка. HYTR требует отдельный VPS."; fi
+  if [[ $cmd == join ]]; then
+    [[ -t 0 ]] || die "Pairing requires a terminal"
+    hytr_link_prepare join; return
+  fi
   if [[ $cmd == install || ( -z $cmd && -t 0 && -t 1 ) ]]; then
     [[ $EUID == 0 ]] || die "Нужны права root"
     if [[ -t 0 ]]; then
-      banner "HYTR" "$SELF_VERSION · experimental"
-      c=
-      choose c "Межсерверная архитектура" direct-tt "direct-tt|Direct · TrustTunnel H2/H3|Сначала VPS-2" "reverse-hy2|Reverse · Hysteria2|Сначала VPS-1" "direct-hy2|Direct · Hysteria2|Сначала VPS-2" "join|Подключиться по коду|Второй VPS" "exit|Выход|"
+      printf '\nHYTR %s | EXPERIMENTAL\n--------------------------------------------------\n' "$SELF_VERSION"
+      printf '1. Direct TrustTunnel (H2/H3)   - VPS-2 first\n2. Reverse Hysteria2           - VPS-1 first\n3. Direct Hysteria2            - VPS-2 first\n4. Join by pairing code         - second VPS\n0. Exit\n'
+      IFS= read -r -p "Select [1]: " c || return 0
+      case $c in ""|1) c=direct-tt;; 2) c=reverse-hy2;; 3) c=direct-hy2;; 4) c=join;; 0) c=exit;; esac
       case $c in
         direct-tt) hytr_original_main install "${2:-}";;
         reverse-hy2|direct-hy2|join) hytr_link_prepare "$c";;
