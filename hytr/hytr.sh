@@ -3,8 +3,8 @@
 set -uo pipefail
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 umask 022
-SELF_VERSION=0.1.0-alpha.1
-PY_SHA=42c553ebff7bdd4e
+SELF_VERSION=0.2.0
+PY_SHA=2618ba454469e8d2
 # shellcheck shell=bash
 # ── Единый интерфейс: сообщения, шаги, вопросы, меню, карточки ─────────────────
 # Общий для tt-endpoint.sh (ttctl) и tt-gateway.sh (ttgwctl).
@@ -445,6 +445,7 @@ APPLY_CHANGED=0
 apply_manifest() { # каталог-сборки манифест функция-проверки
   local stage=$1 manifest=$2 health=$3 bk line f dst mode own act i=0 rc=0 done_count=0 activated=0 rollback_rc=0
   local -a changed=() acts=()
+  local -A old_active=() old_enabled=() old_load=()
   while IFS='|' read -r f dst mode own act; do
     [[ -n $f ]] || continue
     [[ -f $stage/$f && -n $dst ]] || { warn "Не найден файл сборки: $f"; return 1; }
@@ -467,6 +468,13 @@ apply_manifest() { # каталог-сборки манифест функция
     printf '%s\n' "$dst" >"$bk/$i.path" || return 1
     [[ " ${acts[*]} " == *" $act "* ]] || acts+=("$act")
   done
+  local action u
+  for action in "${acts[@]}"; do
+    case $action in restart:*|reload:*) u=${action#*:};; nginx) u=nginx;; *) continue;; esac
+    old_active[$u]=$(systemctl is-active "$u" 2>/dev/null || true)
+    old_enabled[$u]=$(systemctl is-enabled "$u" 2>/dev/null || true)
+    old_load[$u]=$(systemctl show "$u" -p LoadState --value 2>/dev/null || true)
+  done
   for line in "${changed[@]}"; do
     IFS='|' read -r f dst mode own act <<<"$line"
     done_count=$((done_count + 1))
@@ -484,6 +492,15 @@ apply_manifest() { # каталог-сборки манифест функция
     apply_actions "${acts[@]}" && "$health" || rc=1
   fi
   if (( rc )); then
+    if (( activated )); then
+      journalctl -u trusttunnel-client -u sing-box -u trusttunnel -n 40 --no-pager >>"$LOG" 2>&1 || true
+      for u in "${!old_load[@]}"; do
+        if [[ ${old_load[$u]} == not-found || -z ${old_load[$u]} ]]; then
+          systemctl stop "$u" >>"$LOG" 2>&1 || true
+          systemctl disable "$u" >>"$LOG" 2>&1 || true
+        fi
+      done
+    fi
     for ((i = done_count; i >= 1; i--)); do
       dst=$(cat "$bk/$i.path")
       if [[ -e $bk/$i.absent ]]; then
@@ -493,7 +510,13 @@ apply_manifest() { # каталог-сборки манифест функция
       fi
     done
     if (( activated )); then
-      apply_actions "${acts[@]}" >>"$LOG" 2>&1 || rollback_rc=1
+      systemctl daemon-reload >>"$LOG" 2>&1 || rollback_rc=1
+      for u in "${!old_load[@]}"; do
+        [[ ${old_load[$u]} != not-found && -n ${old_load[$u]} ]] || continue
+        if [[ ${old_enabled[$u]} == disabled ]]; then systemctl disable "$u" >>"$LOG" 2>&1 || rollback_rc=1; fi
+        if [[ ${old_active[$u]} == active ]]; then systemctl restart "$u" >>"$LOG" 2>&1 || rollback_rc=1
+        else systemctl stop "$u" >>"$LOG" 2>&1 || rollback_rc=1; fi
+      done
     fi
     if (( rollback_rc )); then
       warn "Откат неполный — нужна ручная проверка (копия: $bk)"
@@ -572,6 +595,22 @@ DOMAIN_RE='^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{2,63}$'
 
 srv_domain() { cf DOMAIN; }
 srv_port() { cf PORT 443; }
+srv_port_suffix() { [[ $1 == 443 ]] || printf ':%s' "$1"; return 0; }
+srv_valid_port() {
+  v_port "$1" && (( 10#$1 != 80 && 10#$1 != DECOY_PORT && 10#$1 != 1987 ))
+}
+srv_select_port() {
+  section "Порт зарубежного сервера" "TrustTunnel слушает выбранный порт TCP и UDP. По умолчанию 443." "80/tcp нужен для ACME; 8008 и 1987 — внутренние порты."
+  local default_port
+  default_port=$(cf PORT 443)
+  if [[ -n ${PORT:-} ]]; then
+    srv_valid_port "$PORT" || die "Недопустимый порт TrustTunnel: $PORT"
+  else
+    PORT=
+    ask PORT "Порт TrustTunnel (TCP + UDP)" "$default_port" "" "Порт 1–65535, кроме 80, 8008 и 1987" srv_valid_port
+  fi
+  PORT=$((10#$PORT))
+}
 cert_dir() { echo "$ETC/certs/$(srv_domain)"; }
 creds() { py creds "$@"; }
 user_names() { creds list 2>/dev/null | cut -f1; }
@@ -640,7 +679,7 @@ http {
 $([[ -e /proc/net/if_inet6 ]] && echo "        listen [::]:80 default_server;")
         server_name _;
         location ^~ /.well-known/acme-challenge/ { root $ACME_ROOT; default_type text/plain; }
-        location / { return 301 https://\$host\$request_uri; }
+        location / { return 301 https://\$host$(srv_port_suffix "$(srv_port)")\$request_uri; }
     }
     server {
         listen 127.0.0.1:$DECOY_PORT;
@@ -924,7 +963,7 @@ s_dns() {
 }
 s_theme() {
   local t
-  section "Сайт-заглушка" "Его видит любой, кто откроет https://$(cf DECOY_DOMAIN "$(srv_domain)") в браузере." "Сейчас: $(theme_name "$(cf THEME)")"
+  section "Сайт-заглушка" "Его видит любой, кто откроет https://$(cf DECOY_DOMAIN "$(srv_domain)")$(srv_port_suffix "$(srv_port)") в браузере." "Сейчас: $(theme_name "$(cf THEME)")"
   choose_theme t "$(cf THEME random)"
   conf_set THEME "$t"
   srv_decoy && ok "Сайт обновлён: $(theme_name "$t")"
@@ -998,7 +1037,7 @@ srv_status() {
   chk "nginx работает (сайт и продление сертификата)" 'systemctl is-active --quiet nginx'
   for d in "$(srv_domain)" ${CFG[DECOY_DOMAIN]:+"${CFG[DECOY_DOMAIN]}"}; do
     c=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 8 --resolve "$d:$(srv_port):127.0.0.1" "https://$d:$(srv_port)/" 2>/dev/null || true)
-    chk "https://$d открывается как обычный сайт" '[[ $c == 200 ]]'
+    chk "https://$d$(srv_port_suffix "$(srv_port)") открывается как обычный сайт" '[[ $c == 200 ]]'
   done
   if [[ $(cf CERT_CLIENT) != self ]]; then
     ip=$(public_ip)
@@ -1048,20 +1087,20 @@ srv_uninstall() {
 # ── установка ────────────────────────────────────────────────────────────────
 srv_preflight_ports() {
   local p who svc
-  for p in 80 443; do
+  for p in 80 "$PORT"; do
     who=$(port_users tcp "$p")
     [[ -z $who || $who == *nginx* || $who == *trusttunnel* ]] && continue
     warn "Порт $p/tcp занят: $who"
     svc=; case $who in *apache2*) svc=apache2 ;; *httpd*) svc=httpd ;; esac
-    if [[ -n $svc ]] && yesno "Остановить и отключить $svc? Порты 80 и 443 нужны серверу" n; then
+    if [[ -n $svc ]] && yesno "Остановить и отключить $svc? Порты 80 и $PORT нужны серверу" n; then
       systemctl disable --now "$svc" >>"$LOG" 2>&1 || true; sleep 1
       [[ -z $(port_users tcp "$p") ]] && { ok "$svc остановлен и отключён"; continue; }
     fi
     yesno "Продолжить с занятым портом? Сервер может не запуститься" n || die "Освободите порт $p и запустите установку снова"
   done
-  who=$(port_users udp 443)
-  [[ -n $who && $who != *trusttunnel* ]] && warn "Порт 443/udp занят ($who) — HTTP/3 работать не будет"
-  ok "Порты 80 и 443 свободны"
+  who=$(port_users udp "$PORT")
+  [[ -n $who && $who != *trusttunnel* ]] && warn "Порт $PORT/udp занят ($who) — HTTP/3 работать не будет"
+  ok "Проверка портов 80/tcp и $PORT tcp+udp завершена"
 }
 norm_domain() { local d=${1,,}; d=${d//[[:space:]]/}; d=${d#http://}; d=${d#https://}; d=${d%%/*}; d=${d%%:*}; printf '%s' "${d%.}"; }
 v_domain() { [[ $(norm_domain "$1") =~ $DOMAIN_RE ]]; }
@@ -1070,7 +1109,7 @@ v_port() { [[ $1 =~ ^[0-9]{1,5}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
 v_users() { local n seen=" "; for n in $1; do [[ $n =~ $NAME_RE && $seen != *" $n "* ]] || return 1; seen+="$n "; done; [[ $seen != " " ]]; }
 
 srv_questions() {
-  local ip r existing t dd p ac
+  local ip r existing t dd ac
   ip=$(public_ip)
   section "Домен" \
     "Создайте у регистратора A-запись: домен → ${ip:-IP этого сервера}." \
@@ -1102,12 +1141,10 @@ srv_questions() {
   if [[ -n ${APP_DNS:-} ]]; then ok "DNS: $(dns_name "$APP_DNS")"
   else APP_DNS=$(cf APP_DNS); [[ -f $CONF ]] || APP_DNS=; pick_app_dns cloudflare; fi
 
-  PORT=${PORT:-$(cf PORT 443)}; THEME=${THEME:-$(cf THEME random)}; ACME_CLIENT=${ACME_CLIENT:-$(cf ACME_CLIENT acme)}
+  THEME=${THEME:-$(cf THEME random)}; ACME_CLIENT=${ACME_CLIENT:-$(cf ACME_CLIENT acme)}
   DECOY_DOMAIN=${DECOY_DOMAIN:-$(cf DECOY_DOMAIN)}
   echo
-  if yesno "Дополнительные параметры (порт, сайт-заглушка, сертификаты)?" n; then
-    section "Порт" "443 — как у любого сайта. Другой порт заметнее."
-    p=$PORT; PORT=; ask PORT "Порт" "$p" "" "Число от 1 до 65535" v_port; PORT=$((10#$PORT))
+  if yesno "Дополнительные параметры (сайт-заглушка, сертификаты)?" n; then
     section "Сайт-заглушка" "Его видит любой, кто откроет домен в браузере."
     t=$THEME; THEME=; choose_theme THEME "$t"
     section "Второе имя для сайта" "Обычно не нужно: сайт открывается по тому же домену." \
@@ -1125,7 +1162,7 @@ srv_questions() {
 
   card "Проверьте настройки"
   kv "Сервер" "$DOMAIN:$PORT  (TCP + UDP)"
-  kv "Сайт-заглушка" "https://${DECOY_DOMAIN:-$DOMAIN} · тема: $(theme_name "$THEME")"
+  kv "Сайт-заглушка" "https://${DECOY_DOMAIN:-$DOMAIN}$(srv_port_suffix "$PORT") · тема: $(theme_name "$THEME")"
   if [[ ${CERT_SELF_SIGNED:-0} == 1 ]]; then kv "Сертификат" "самоподписанный (тестовый стенд)"
   else kv "Сертификат" "Let's Encrypt · $([[ $ACME_CLIENT == certbot ]] && echo certbot || echo acme.sh)${EMAIL:+ · $EMAIL}"; fi
   kv "Пользователи" "${USERS:-$existing}"
@@ -1141,6 +1178,11 @@ srv_install() {
   step "Проверка системы"
   ok "$(sys_line)"
   arch >/dev/null || die "Процессор $(uname -m) не поддерживается: нужен x86_64 или aarch64"
+  if hytr_is_link; then
+    PORT=$(cf LINK_TT_PORT)
+    srv_valid_port "$PORT" || die "Некорректный порт пары"
+    note "TrustTunnel port: $PORT (TCP + UDP, from pairing)"
+  else srv_select_port; fi
   srv_preflight_ports
   srv_questions
   conf_set ROLE server DOMAIN "$DOMAIN" DECOY_DOMAIN "$DECOY_DOMAIN" PORT "$PORT" EMAIL "$EMAIL" ACME_CLIENT "$ACME_CLIENT" \
@@ -1174,8 +1216,8 @@ srv_install() {
   apply_manifest "$s" "nginx.conf|/etc/nginx/nginx.conf|644|root:root|nginx" true || die "nginx не принял настройки. Журнал: $LOG"
   rm -rf "${s:?}"
   case $(fw_kind) in
-    none) note "Файрвол не включён — проверьте, что у хостера открыты 80/tcp и $PORT tcp+udp" ;;
-    *) fw_open 80/tcp "$PORT/tcp" "$PORT/udp" || die "Не удалось открыть порты"; ok "Файрвол: открыты 80/tcp и $PORT tcp+udp" ;;
+    none) if hytr_is_link; then note "80/tcp ACME; TrustTunnel — private overlay (nft guard)"; else note "Файрвол не включён — проверьте, что у хостера открыты 80/tcp и $PORT tcp+udp"; fi ;;
+    *) if hytr_is_link; then fw_open 80/tcp || die "ACME firewall"; ok "80/tcp ACME; TrustTunnel — private overlay"; else fw_open 80/tcp "$PORT/tcp" "$PORT/udp" || die "Не удалось открыть порты"; ok "Файрвол: открыты 80/tcp и $PORT tcp+udp"; fi ;;
   esac
 
   step "Сертификат"
@@ -1222,7 +1264,7 @@ srv_install() {
   printf '\n  %s✓ Сервер TrustTunnel готов%s\n' "$c_ok$c_b" "$c_0"
   card "Сервер"
   kv "Адрес" "$DOMAIN:$PORT"
-  kv "Сайт" "https://${DECOY_DOMAIN:-$DOMAIN} — обычный сайт для посторонних"
+  kv "Сайт" "https://${DECOY_DOMAIN:-$DOMAIN}$(srv_port_suffix "$PORT") — обычный сайт для посторонних"
   kv "Сертификат" "$(cert_label)"
   kv "Управление" "hytr"
   kv "Журнал" "$LOG"
@@ -1303,7 +1345,7 @@ onoff() { [[ ${1:-0} == 1 ]] && echo "да" || echo "нет"; }
 
 ep_host() { py ep host 2>/dev/null || echo "?"; }
 
-hytr_tt_ep_info() { py ep info 2>/dev/null || echo "?"; }
+ep_info() { py ep info 2>/dev/null || echo "?"; }
 
 doh_name() {
   case ${1:-cloudflare} in
@@ -1386,8 +1428,10 @@ gw_apply() {
 
 gw_set() { settings_transaction gw_apply "$@"; }
 
-hytr_tt_guard() {
-  local data kind addr port endpoints='' dns='' a=''
+gw_guard() {
+  local data kind addr port endpoints='' dns='' a='' link_oif=''
+  conf_load
+  if hytr_is_link; then link_oif='oifname "wg-hytr" '; fi
   data=$(py guard-targets "$TTC_DIR/trusttunnel_client.toml") || return 1
   while read -r kind addr port; do
     [[ -n $kind ]] || continue
@@ -1398,12 +1442,12 @@ hytr_tt_guard() {
     esac
   done <<<"$data"
   if [[ -n $endpoints ]]; then
-    a+="meta skuid ttclient ip daddr . tcp dport { $endpoints } accept"$'\n'
-    a+="meta skuid ttclient ip daddr . udp dport { $endpoints } accept"$'\n'
+    a+="meta skuid ttclient ${link_oif}ip daddr . tcp dport { $endpoints } accept"$'\n'
+    a+="meta skuid ttclient ${link_oif}ip daddr . udp dport { $endpoints } accept"$'\n'
   else
     warn "hytr guard: нет разрешённых адресов сервера"
   fi
-  if [[ -n $dns ]]; then
+  if [[ -n $dns ]] && ! hytr_is_link; then
     a+="meta skuid ttclient ip daddr { $dns } udp dport 53 accept"$'\n'
     a+="meta skuid ttclient ip daddr { $dns } tcp dport 53 accept"$'\n'
   fi
@@ -1597,10 +1641,9 @@ ru_status() {
 }
 
 tunnel_alive() { # по IP, без DNS: любой HTTP-ответ — туннель работает
-  local u c p=$SOCKS_PORT
-  if hytr_is_hy2; then p=$TEST_PORT; fi
+  local u c
   for u in https://1.1.1.1/cdn-cgi/trace https://9.9.9.9/; do
-    c=$(curl -q -s --noproxy '' -o /dev/null -w '%{http_code}' -m 12 -x "socks5h://127.0.0.1:$p" "$u" 2>/dev/null)
+    c=$(curl -q -s --noproxy '' -o /dev/null -w '%{http_code}' -m 12 -x "socks5h://127.0.0.1:$SOCKS_PORT" "$u" 2>/dev/null)
     [[ -n $c && $c != 000 ]] && return 0
   done
   return 1
@@ -1620,7 +1663,7 @@ watchdog() { # раз в минуту по таймеру: туннель жив
   fails=$((fails + 1)); (( since )) || since=$now
   echo "$fails $since" >"$st"
   echo "$(date '+%F %T') сторож: туннель не отвечает (попытка $fails)" >>"$LOG"
-  (( fails == 2 || fails % 10 == 0 )) && systemctl restart "$(hytr_unit)"
+  (( fails == 2 || fails % 10 == 0 )) && systemctl restart trusttunnel-client
   (( fails == 3 )) && tg_send "⚠️ Туннель TrustTunnel не работает с $(date -d "@$since" '+%H:%M'). Перезапуск клиента не помог; устройства без интернета."
   return 0
 }
@@ -1645,15 +1688,12 @@ gw_repin() {
   endpoint_rollback "$bk"
 }
 
-udp_works() { if hytr_is_hy2; then py udp-test "$TEST_PORT"; else py udp-test "$SOCKS_PORT"; fi; }
+udp_works() { py udp-test "$SOCKS_PORT"; }
 
 gw_udp() { # auto|tunnel|block
   local m=${1:-auto}
   case $m in auto|tunnel|block) ;; *) die "Режим UDP: auto, tunnel или block" ;; esac
-  if [[ $m == auto ]]; then
-    if hytr_is_hy2 && [[ $(cf UDP_MODE tunnel) == block ]]; then gw_set UDP_MODE tunnel || return 1; fi
-    if udp_works; then m=tunnel; else m=block; fi
-  fi
+  if [[ $m == auto ]]; then if udp_works; then m=tunnel; else m=block; fi; fi
   gw_set UDP_MODE "$m" || die "Не удалось применить"
   ok "Режим UDP: $m — $([[ $m == tunnel ]] && echo 'UDP идёт через туннель' || echo 'UDP наружу не выпускается, браузеры переходят на TCP')"
 }
@@ -1687,7 +1727,7 @@ sb_install() {
 
 sb_version() { "$SB_BIN" version 2>/dev/null | awk 'NR==1{print "v"$3}'; }
 
-hytr_tt_update_client() {
+gw_update_client() {
   local cur want bk
   cur=$(bin_version "$TTC_DIR"); want=${1:-$(gh_latest TrustTunnel/TrustTunnelClient)}
   section "Клиент TrustTunnel" "Установлен: $cur · последний: ${want:-не удалось узнать}"
@@ -1843,7 +1883,7 @@ hy_hop_check() { # диапазон порт-Hysteria
   [[ -z $busy ]] || { err "В диапазоне $1 уже слушают другие UDP-службы: $busy"; return 1; }
 }
 hy_guard() {
-  local dns uid hop port mark_rules table=''
+  local dns uid hop port table=''
   uid=$(id -u sing-box) || return 1
   dns=$(python3 -I - "$HY_CONFIG" <<'PY'
 import ipaddress,json,sys
@@ -1875,11 +1915,6 @@ PY
   }
 }"
   fi
-  if hytr_is_hy2; then
-    mark_rules="meta mark $HY_MARK oifname \"wg-hytr\" ip daddr 10.77.0.2 tcp dport 19080 accept"
-  else
-    mark_rules="meta mark $HY_MARK ip daddr 127.0.0.1 tcp dport $SOCKS_PORT accept"$'\n'"meta mark $HY_MARK ip daddr 127.0.0.1 meta l4proto udp accept"
-  fi
   # Всё применяется одной транзакцией; при выключенном port hopping таблицы hytr_hop не остаётся.
   nft -f - <<NFT
 table ip hytr_hop
@@ -1891,9 +1926,10 @@ table inet hytr_guard {
   chain output {
     type filter hook output priority filter; policy accept;
     meta skuid != $uid return
-    $mark_rules
-    meta mark $HY_MARK counter reject
     ct state established,related accept
+    meta mark $HY_MARK ip daddr 127.0.0.1 tcp dport $SOCKS_PORT accept
+    meta mark $HY_MARK ip daddr 127.0.0.1 meta l4proto udp accept
+    meta mark $HY_MARK counter reject
     $dns
     meta nfproto ipv6 counter reject
     fib daddr type local counter reject
@@ -1965,15 +2001,11 @@ EOF
 gw_stage() {
   local s=$1
   hy_cert_check "$(cf HY_HOST)" "$(cf HY_CERT)" "$(cf HY_KEY)" || { err "TLS-сертификат не прошёл проверку"; return 1; }
-  if ! hytr_is_hy2; then py render client "$s" || return 1; fi
-  TT_SB_VERSION="$(sb_version)" py render singbox "$s" || return 1
+  py render client "$s" && TT_SB_VERSION="$(sb_version)" py render singbox "$s" || return 1
   "$SB_BIN" check -c "$s/config.json" >>"$LOG" 2>&1 || return 1
   gw_units "$s" || return 1
-  if hytr_is_hy2; then
-    sed -i 's/trusttunnel-client.service/hytr-transport.service/g' "$s/sing-box.service" || return 1
-  fi
   cat <<EOF
-$(if ! hytr_is_hy2; then echo "trusttunnel-client.service|/etc/systemd/system/trusttunnel-client.service|644|root:root|daemon"; fi)
+trusttunnel-client.service|/etc/systemd/system/trusttunnel-client.service|644|root:root|daemon
 sing-box.service|/etc/systemd/system/sing-box.service|644|root:root|daemon
 tt-watchdog.service|/etc/systemd/system/tt-watchdog.service|644|root:root|daemon
 tt-watchdog.timer|/etc/systemd/system/tt-watchdog.timer|644|root:root|daemon
@@ -1981,15 +2013,15 @@ tt-ru.service|/etc/systemd/system/tt-ru.service|644|root:root|daemon
 tt-ru.timer|/etc/systemd/system/tt-ru.timer|644|root:root|daemon
 hytr-cert.service|/etc/systemd/system/hytr-cert.service|644|root:root|daemon
 hytr-cert.timer|/etc/systemd/system/hytr-cert.timer|644|root:root|daemon
-$(if ! hytr_is_hy2; then echo "trusttunnel_client.toml|$TTC_DIR/trusttunnel_client.toml|640|root:ttclient|restart:trusttunnel-client"; fi)
+trusttunnel_client.toml|$TTC_DIR/trusttunnel_client.toml|640|root:ttclient|restart:trusttunnel-client
 config.json|$HY_CONFIG|640|root:sing-box|restart:sing-box
 EOF
 }
 gw_health() {
   local i ip=""
-  unit_up "$(hytr_unit)" 10 && unit_up sing-box 8 || return 1
+  unit_up trusttunnel-client 10 && unit_up sing-box 8 || return 1
   ss -H -lunp "sport = :$(cf HY_PORT)" | grep -Fq 'sing-box' || return 1
-  nft list table inet "$(hytr_guard_table)" >/dev/null && nft list table inet hytr_guard >/dev/null || return 1
+  nft list table inet tt_guard >/dev/null && nft list table inet hytr_guard >/dev/null || return 1
   if [[ -n $(cf HY_HOP) ]]; then
     nft list table ip hytr_hop | grep -F "redirect to :$(cf HY_PORT)" >/dev/null || { err "Port hopping не включился"; return 1; }
   fi
@@ -1999,6 +2031,7 @@ gw_health() {
     sleep 2
   done
   if (( HY_TUNNEL_OPTIONAL )); then warn "TrustTunnel сейчас не отвечает; изменение, не касающееся туннеля, применено"; return 0; fi
+  journalctl -u trusttunnel-client -u sing-box -n 40 --no-pager >>"$LOG" 2>&1 || true
   err "Нет выхода через TrustTunnel"; return 1
 }
 hy_set_optional() { # команда подкоманда
@@ -2011,7 +2044,7 @@ hy_set_optional() { # команда подкоманда
   esac
 }
 gw_reconcile() {
-  gw_guard && hy_guard && gw_health
+  { ! hytr_is_link || hytr_link_check; } && gw_guard && hy_guard && gw_health
 }
 hy_valid_port() {
   v_port "$1" && (( 10#$1 != 443 ))
@@ -2027,7 +2060,7 @@ hy_pkgs() {
   local m; for m in python3 openssl curl gpg nft ss ip flock qrencode; do command -v "$m" >/dev/null || return 1; done
 }
 hy_import() {
-  local key=${TT_KEY:-} address=${TT_HOST:-} user=${TT_USER:-} pass=${TT_PASS:-} proto=${TT_PROTO:-} p=${TT_PORT:-443}
+  local key=${TT_KEY:-} address=${TT_HOST:-} user=${TT_USER:-} pass=${TT_PASS:-} proto=${TT_PROTO:-} p=${TT_PORT:-$(cf LINK_TT_PORT 443)}
   if [[ -n $key ]]; then
     if printf '%s' "$key" | py ep import -; then return 0; fi
     [[ -t 0 ]] || return 1
@@ -2049,13 +2082,13 @@ hy_import() {
       ask address "Адрес TrustTunnel (домен или IPv4, с портом)" "" '^[A-Za-z0-9.-]+(:[0-9]{1,5})?$' "Пример: vpn.example.com:443"
     fi
     if [[ $address == *:* ]]; then p=${address##*:}; address=${address%:*}; fi
-    if ! v_port "$p"; then warn "Некорректный порт"; [[ -t 0 ]] || return 1; address=; p=443; continue; fi
+    if ! v_port "$p"; then warn "Некорректный порт"; [[ -t 0 ]] || return 1; address=; p=$(cf LINK_TT_PORT 443); continue; fi
     ask user "Логин TrustTunnel" "" '^[^[:space:]]+$' "Логин без пробелов"
     ask_secret pass "Пароль TrustTunnel (не отображается)"
     choose proto "Протокол TrustTunnel" http2 "http2|HTTP/2|TCP" "http3|HTTP/3|UDP"
     if TT_HOST="$address" TT_PORT="$((10#$p))" TT_USER="$user" TT_PASS="$pass" TT_PROTO="$proto" py ep set; then return 0; fi
     [[ -t 0 ]] || return 1
-    address=; user=; pass=; proto=; p=443
+    address=; user=; pass=; proto=; p=$(cf LINK_TT_PORT 443)
   done
 }
 hy_links() { # в stdout только ссылки, пояснения — в stderr
@@ -2117,6 +2150,7 @@ gw_install() {
     ask port "UDP-порт (443 зарезервирован)" "$(cf HY_PORT 4433)" "" "Допустимый порт кроме 443" hy_valid_port
   fi
   hy_valid_port "$port" || die "Порт 443 запрещён"
+  if hytr_is_link && [[ $(hytr_link_get listener) == True && $((10#$port)) == "$(hytr_link_get port)" ]]; then die "Ingress UDP port conflicts with interserver link"; fi
   port=$((10#$port))
   choose mode "Обфускация" "$(cf HY_MODE salamander)" "salamander|Salamander|" "none|Без обфускации|"
   [[ $mode == salamander || $mode == none ]] || die "Неверный режим"
@@ -2133,11 +2167,8 @@ gw_install() {
   ensure_swap
   run "Установка зависимостей" hy_pkgs || die "Не удалось установить зависимости"
   if [[ -n $hop ]]; then hy_hop_check "$hop" "$port" || die "Port hopping не настроен"; fi
-  if hytr_is_hy2; then
-    section "3. Межсерверный транспорт" "$(cf LINK_MODE)"
-    hytr_link_check || die "Сначала запустите транспорт на обоих VPS"
-  else
   section "3. Сервер TrustTunnel" "Используйте готовый зарубежный сервер, tt или hytr."
+  if hytr_is_link; then note "Private link: 10.77.0.2:$(cf LINK_TT_PORT); TLS hostname remains unchanged."; fi
   # Конфиг sing-box есть только после успешного запуска. Пока его нет, сохранённый ключ можно заменить.
   if [[ -f $ETC/endpoint.json && -f $HY_CONFIG ]]; then
     [[ -z ${TT_KEY:-}${TT_HOST:-} ]] || die "Для смены сервера используйте hytr endpoint"
@@ -2146,7 +2177,6 @@ gw_install() {
   else hy_import || die "Некорректный ключ"; fi
   # Endpoint pinning is mandatory, only the configured TrustTunnel IPv4 addresses are allowed.
   py ep pin || die "Не удалось определить IPv4 сервера"
-  fi
   section "4. Сертификат Hysteria2" "Можно использовать сертификат Teleport без повторного выпуска."
   while ! hy_cert_select "$host"; do
     [[ -t 0 ]] || die "Не удалось подготовить сертификат"
@@ -2160,14 +2190,14 @@ gw_install() {
   id ttclient >/dev/null 2>&1 || useradd -r -g ttclient -d /nonexistent -s /sbin/nologin -M ttclient || die "useradd ttclient"
   if [[ ! -x $SB_BIN ]]; then sb_install "$SB_PINNED" || die "sing-box не установлен"; fi
   [[ $(id -gn sing-box) == sing-box && $(id -gn ttclient) == ttclient ]] || die "Неверные группы сервисных пользователей"
-  if ! hytr_is_hy2 && [[ ! -x $TTC_DIR/trusttunnel_client ]]; then bin_install client "$TTC_PINNED" || die "TrustTunnel client не установлен"; fi
+  if [[ ! -x $TTC_DIR/trusttunnel_client ]]; then bin_install client "$TTC_PINNED" || die "TrustTunnel client не установлен"; fi
   # Повторный install сохраняет ранее выбранные настройки.
   section "6. DNS и маршрутизация"
   if [[ -z ${DOH:-} && $existing == 0 && -z $(cf DOH) && -t 0 ]]; then
     DOH=quad9; DOH_URL=; dns_explain_tunnel; pick_doh
   else DOH=${DOH:-$(cf DOH quad9)}; DOH_URL=${DOH_URL:-$(cf DOH_URL)}; fi
   if [[ -z ${RU_ENABLE:-} && $existing == 0 ]]; then
-    if yesno "Российские ресурсы напрямую, остальное через межсерверный туннель?" y; then RU_ENABLE=1; else RU_ENABLE=0; fi
+    if yesno "Российские ресурсы напрямую, остальное через TrustTunnel?" y; then RU_ENABLE=1; else RU_ENABLE=0; fi
   fi
   if [[ -z ${RU_DNS:-} && $existing == 0 && -z $(cf RU_DNS) && ${RU_ENABLE:-1} == 1 && -t 0 ]]; then
     RU_DNS=yandex-doh; RU_DNS_CUSTOM=; dns_explain_ru; pick_ru_dns
@@ -2180,7 +2210,7 @@ gw_install() {
   conf_set ROLE gateway HY_HOST "$host" HY_PORT "$port" HY_MODE "$mode" HY_CERT "$cert" HY_KEY "$key" HY_CERT_MODE "$cmode" HY_TP_SOURCE "$tp_source" PIN_MODE pin DOH "$DOH" DOH_URL "$DOH_URL" RU_DNS "$RU_DNS" RU_DNS_CUSTOM "$RU_DNS_CUSTOM" HY_HOP "$hop" RU_DIRECT "$(cf RU_DIRECT 0)" RU_GUARD "$(cf RU_GUARD 1)" RU_GEOIP "$(cf RU_GEOIP 0)" RU_SUFFIX "$(cf RU_SUFFIX 1)" UDP_MODE "$(cf UDP_MODE tunnel)" LOG_LEVEL "$(cf LOG_LEVEL warn)" || die "Не удалось сохранить настройки"
   # shellcheck disable=SC2086
   py hy init $names || die "Не удалось создать клиентов"
-  systemctl is-active --quiet sing-box || { if [[ -f $HY_CONFIG ]]; then systemctl start "$(hytr_unit)" sing-box || die "Не удалось возобновить службы"; fi; }
+  systemctl is-active --quiet sing-box || { if [[ -f $HY_CONFIG ]]; then systemctl start trusttunnel-client sing-box || die "Не удалось возобновить службы"; fi; }
   section "7. Запуск и проверка"
   if ! gw_apply; then
     if [[ -n $install_backup ]]; then
@@ -2214,25 +2244,25 @@ gw_renew() {
 }
 gw_status() {
   kv "Вход" "$(cf HY_HOST):$(cf HY_PORT)/UDP · $(cf HY_MODE)"
-  kv "Транспорт" "$(ep_info)"
+  kv "TrustTunnel" "$(ep_info)"
   kv "Port hopping" "$(cf HY_HOP выключен)"
-  systemctl is-active sing-box "$(hytr_unit)" tt-watchdog.timer hytr-cert.timer || true
+  systemctl is-active sing-box trusttunnel-client tt-watchdog.timer hytr-cert.timer || true
   ss -lunp "sport = :$(cf HY_PORT)"
   ru_status
   kv "Выход через туннель" "$(gw_exit_ip || echo недоступен)"
 }
 role_apply() { case $(role) in server) srv_apply ;; gateway) gw_apply ;; *) return 1 ;; esac; }
-hytr_original_update() {
+self_update() {
   local tmp ver current=$SELF_VERSION sum expected
   SELF_UPDATED=0
   tmp=$(mktemp -d) || return 1
-  if ! fetch "https://raw.githubusercontent.com/$TT_REPO/main/hytr/VERSION" "$tmp/version"; then rm -rf "$tmp"; return 1; fi
+  if ! fetch "https://raw.githubusercontent.com/$TT_REPO/hytr-dev/hytr/VERSION" "$tmp/version"; then rm -rf "$tmp"; return 1; fi
   ver=$(cat "$tmp/version")
   if [[ ! $ver =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then rm -rf "$tmp"; return 1; fi
   if [[ $ver == "$current" ]]; then rm -rf "$tmp"; ok "Актуальная версия $ver"; return 0; fi
   [[ $(printf '%s\n' "$current" "$ver" | sort -V | tail -1) == "$ver" ]] || { rm -rf "$tmp"; return 1; }
-  if ! fetch "https://github.com/$TT_REPO/releases/download/hytr-v$ver/hytr.sh" "$tmp/hytr.sh" ||
-     ! fetch "https://github.com/$TT_REPO/releases/download/hytr-v$ver/hytr.sh.sha256" "$tmp/hytr.sh.sha256"; then
+  if ! fetch "https://raw.githubusercontent.com/$TT_REPO/hytr-dev/hytr/hytr.sh" "$tmp/hytr.sh" ||
+     ! fetch "https://raw.githubusercontent.com/$TT_REPO/hytr-dev/hytr/hytr.sh.sha256" "$tmp/hytr.sh.sha256"; then
     rm -rf "$tmp"; warn "Релиз $ver недоступен или ещё не опубликован; установленный скрипт не изменён"; return 1
   fi
   sum=$(cat "$tmp/hytr.sh.sha256")
@@ -2339,6 +2369,10 @@ hytr_original_main() {
   fi
   py_install || die "Не удалось установить Python-модуль"
   conf_load
+  if hytr_is_link && [[ $cmd == install ]]; then
+    hytr_link_pkgs && hytr_link_apply || die "Link setup failed; retry install or use transport repair"
+  fi
+  if [[ $cmd == transport ]]; then hytr_transport_cmd "$r"; return; fi
   if [[ $(role) == gateway && $cmd != install && $cmd != enable && $cmd != disable && $cmd != status && $cmd != list && $cmd != show && $cmd != qr && $cmd != help && $cmd != cert && $cmd != update && $cmd != logs && $cmd != doctor && $cmd != notify ]]; then
     systemctl is-active --quiet sing-box || die "Шлюз остановлен; сначала hytr enable"
   fi
@@ -2381,8 +2415,8 @@ hytr_original_main() {
       esac ;;
     watchdog) need_role gateway; watchdog ;;
     renew) need_role gateway; gw_renew ;;
-    disable) need_role gateway; systemctl disable --now tt-watchdog.timer tt-ru.timer hytr-cert.timer sing-box "$(hytr_unit)" && { nft delete table ip hytr_hop 2>/dev/null || true; } && fw_close "$(cf HY_PORT)/udp" ;;
-    enable) need_role gateway; systemctl enable --now "$(hytr_unit)" sing-box && gw_apply && fw_open "$(cf HY_PORT)/udp" && systemctl enable --now tt-watchdog.timer hytr-cert.timer ;;
+    disable) need_role gateway; systemctl disable --now tt-watchdog.timer tt-ru.timer hytr-cert.timer sing-box trusttunnel-client && { nft delete table ip hytr_hop 2>/dev/null || true; } && fw_close "$(cf HY_PORT)/udp" ;;
+    enable) need_role gateway; systemctl enable --now trusttunnel-client sing-box && gw_apply && fw_open "$(cf HY_PORT)/udp" && systemctl enable --now tt-watchdog.timer hytr-cert.timer ;;
     help|--help|-h) hytr_usage ;;
     *) hytr_usage; return 1 ;;
   esac
@@ -2539,8 +2573,7 @@ PY
 hy_installed() {
   # Completion is a filesystem check, never a service-liveness check.
   case $(role) in server) [[ -s $TT_DIR/vpn.toml && -s $TT_DIR/hosts.toml && -x $TT_DIR/trusttunnel_endpoint && -s /etc/systemd/system/trusttunnel.service ]] ;;
-    gateway) if hytr_is_hy2; then [[ -s $HY_CONFIG && -s $ETC/hy-users.json && -x $SB_BIN && -s /etc/systemd/system/sing-box.service && -s /etc/hytr-link/meta.json ]]; return; fi
-      [[ -s $HY_CONFIG && -s $ETC/hy-users.json && -s $ETC/endpoint.json && -s $ETC/endpoint.ip &&
+    gateway) [[ -s $HY_CONFIG && -s $ETC/hy-users.json && -s $ETC/endpoint.json && -s $ETC/endpoint.ip &&
                  -x $SB_BIN && -x $TTC_DIR/trusttunnel_client && -s /etc/systemd/system/sing-box.service &&
                  -s /etc/systemd/system/trusttunnel-client.service ]] ;;
     *) return 1 ;;
@@ -2548,9 +2581,9 @@ hy_installed() {
 }
 hy_welcome() {
   banner "Hysteria2 + TrustTunnel" "hytr $SELF_VERSION"
-  note "Клиенты → Hysteria2 → шлюз → межсерверный туннель → зарубежный сервер → Интернет"
+  note "Клиенты → Hysteria2 → шлюз → TrustTunnel → зарубежный сервер → Интернет"
   section "Порядок установки" \
-    "1. Direct TrustTunnel: сначала VPS-2. Hysteria2: сначала слушатель, затем узел по коду." \
+    "1. Зарубежный сервер TrustTunnel (server). Если он уже работает, переустановка не нужна." \
     "2. Получите ключ: tt key ИМЯ или hytr key ИМЯ, либо штатную ссылку tt://." \
     "3. Внутренний шлюз (gateway): домен, UDP/4433, TLS, клиенты; порт 443 не изменяется." \
     "4. Если Teleport уже установлен, выберите его сертификат вместо нового выпуска." \
@@ -2609,11 +2642,11 @@ hy_menu() {
     cls; banner "HYTR" "$SELF_VERSION · $(role)"
     if ! hy_installed; then
       note "Установка не завершена или отсутствуют компоненты. Автоматической переустановки нет."
-      mi 1 "Продолжить установку"; mi 2 "Обновить скрипт"; mi 3 "Журнал"; mi 0 "Выход"; mpick c
+      mi 1 "Продолжить установку"; mi 2 "Обновить скрипт"; mi 3 "Журнал"; mi 4 "Межсерверный транспорт"; mi 0 "Выход"; mpick c
       case $c in
         1) "$BIN" install "$(role)" ;;
         2) if "$BIN" update; then exec "$BIN" menu; fi ;;
-        3) "$BIN" logs ;;
+        3) "$BIN" logs ;; 4) hytr_transport_menu ;;
         0|q|Q|"") return ;;
         *) warn "Неизвестный пункт" ;;
       esac
@@ -2621,13 +2654,14 @@ hy_menu() {
     fi
     if [[ $(role) == gateway ]]; then
       kv "Hysteria2" "$(dot_state sing-box) · $(cf HY_HOST):$(cf HY_PORT)"
-      kv "Межсерверный транспорт" "$(dot_state "$(hytr_unit)") · $(cf LINK_MODE direct-tt)"
+      kv "TrustTunnel" "$(dot_state trusttunnel-client)"
+      kv "Транспорт" "$(cf LINK_MODE direct-tt)"
       mhead "Клиенты"; mi 1 "Список"; mi 2 "Добавить"; mi 3 "Ссылка / QR"; mi 4 "Удалить"
-      mhead "Шлюз"; mi 5 "Состояние"; if hytr_is_hy2; then mi 6 "Код подключения (на слушателе)"; mi 7 "Перезапустить транспорт"; else mi 6 "Сменить сервер TrustTunnel"; mi 7 "Обновить закреплённый IP"; fi
+      mhead "Шлюз"; mi 5 "Состояние"; mi 6 "Сменить сервер TrustTunnel"; mi 7 "Обновить закреплённый IP"
       mi 8 "Обфускация" "$(cf HY_MODE)"; mi 9 "Port hopping" "$(cf HY_HOP off)"
       mi 10 "DNS через туннель"; mi 11 "DNS напрямую"; mi 12 "Маршрутизация и списки"
       mi 13 "Сертификаты" "$(hy_cert_source)"
-      mhead "Обслуживание"; mi 14 "Обновить HYTR"; mi 15 "Обновить компоненты"; mi 16 "Журнал"; mi 17 "Тест скорости"; mi 18 "Остановить"; mi 19 "Запустить"; mi 20 "Применить"; mi 21 "Диагностика"; mi 22 "Уведомления Telegram"; mi 0 "Выход"
+      mhead "Обслуживание"; mi 14 "Обновить HYTR"; mi 15 "Обновить компоненты"; mi 16 "Журнал"; mi 17 "Тест скорости"; mi 18 "Остановить"; mi 19 "Запустить"; mi 20 "Применить"; mi 21 "Диагностика"; mi 22 "Уведомления Telegram"; mi 23 "Межсерверный транспорт"; mi 0 "Выход"
       mpick c
       case $c in
         1) "$BIN" list ;;
@@ -2641,21 +2675,22 @@ hy_menu() {
         12) hy_ru_menu ;; 13) hy_cert_menu ;;
         14) if "$BIN" update; then exec "$BIN" menu; fi ;; 15) "$BIN" components ;; 16) "$BIN" logs ;; 17) "$BIN" speedtest ;;
         18) yesno "Остановить шлюз?" n && "$BIN" disable ;; 19) "$BIN" enable ;; 20) "$BIN" apply ;;
-        21) "$BIN" doctor ;; 22) "$BIN" notify ;;
+        21) "$BIN" doctor ;; 22) "$BIN" notify ;; 23) hytr_transport_menu ;;
         0|q|Q|"") return ;; *) warn "Неизвестный пункт" ;;
       esac
     else
-      kv "TrustTunnel" "$(dot_state trusttunnel) · $(srv_domain)"
+      kv "TrustTunnel" "$(dot_state trusttunnel) · $(srv_domain):$(srv_port)"
+      kv "Транспорт" "$(cf LINK_MODE direct-tt)"
       mhead "Пользователи"; mi 1 "Список"; mi 2 "Добавить"; mi 3 "Ссылка"; mi 4 "Ключ для шлюза"; mi 5 "Сменить пароль"; mi 6 "Удалить"
       mhead "Сервер"; mi 7 "Состояние"; mi 8 "DNS приложений"; mi 9 "Сертификаты" "$(hy_cert_source)"
-      mhead "Обслуживание"; mi 10 "Обновить HYTR"; mi 11 "Обновить TrustTunnel"; mi 12 "Журнал"; mi 13 "Тест скорости"; mi 14 "Применить"; mi 15 "Настройки сервера"; mi 16 "Диагностика"; mi 0 "Выход"
+      mhead "Обслуживание"; mi 10 "Обновить HYTR"; mi 11 "Обновить TrustTunnel"; mi 12 "Журнал"; mi 13 "Тест скорости"; mi 14 "Применить"; mi 15 "Настройки сервера"; mi 16 "Диагностика"; mi 17 "Межсерверный транспорт"; mi 0 "Выход"
       mpick c
       case $c in
         1) "$BIN" users ;;
         2|3|4|5|6) n=; ask n "Имя пользователя" "" "$NAME_RE" "Некорректное имя"
           case $c in 2) "$BIN" add "$n" ;; 3) "$BIN" link "$n" ;; 4) "$BIN" key "$n" ;; 5) yesno "Сменить пароль $n?" n && "$BIN" passwd "$n" ;; 6) yesno "Удалить $n?" n && "$BIN" del "$n" ;; esac ;;
         7) "$BIN" status ;; 8) "$BIN" dns ;; 9) hy_cert_menu ;;
-        10) if "$BIN" update; then exec "$BIN" menu; fi ;; 11) "$BIN" components ;; 12) "$BIN" logs ;; 13) "$BIN" speedtest ;; 14) "$BIN" apply ;; 15) "$BIN" settings ;; 16) "$BIN" doctor ;;
+        10) if "$BIN" update; then exec "$BIN" menu; fi ;; 11) "$BIN" components ;; 12) "$BIN" logs ;; 13) "$BIN" speedtest ;; 14) "$BIN" apply ;; 15) "$BIN" settings ;; 16) "$BIN" doctor ;; 17) hytr_transport_menu ;;
         0|q|Q|"") return ;; *) warn "Неизвестный пункт" ;;
       esac
     fi
@@ -2695,12 +2730,13 @@ hy_diagnostics() {
   section "Диагностика HYTR" "$(sys_line)"
   local u
   if [[ $(role) == gateway ]]; then
-    for u in sing-box "$(hytr_unit)" hytr-cert.timer tt-watchdog.timer tt-ru.timer; do kv "$u" "$(systemctl is-active "$u" 2>/dev/null || true)"; done
+    for u in sing-box trusttunnel-client hytr-cert.timer tt-watchdog.timer tt-ru.timer; do kv "$u" "$(systemctl is-active "$u" 2>/dev/null || true)"; done
     if "$SB_BIN" check -c "$HY_CONFIG" >/dev/null 2>&1; then ok "sing-box check"; else err "sing-box check"; fi
     if hy_cert_check "$(cf HY_HOST)" "$(cf HY_CERT)" "$(cf HY_KEY)" >/dev/null 2>&1; then ok "TLS-сертификат"; else err "TLS-сертификат"; fi
-    for u in hytr_guard "$(hytr_guard_table)"; do if nft list table inet "$u" >/dev/null 2>&1; then ok "nft: $u"; else err "nft: $u"; fi; done
+    for u in hytr_guard tt_guard; do if nft list table inet "$u" >/dev/null 2>&1; then ok "nft: $u"; else err "nft: $u"; fi; done
     kv "Выход через туннель" "$(gw_exit_ip || echo недоступен)"
   else srv_status; fi
+  if hytr_is_link; then hytr_link_status; fi
   note "Журнал: hytr logs. Не публикуйте ключи и необработанные журналы."
 }
 
@@ -3552,6 +3588,14 @@ def ep_cmd(args):
     elif cmd == "host":
         print(ep["hostname"])
     elif cmd == "pin":
+        config = load_conf()
+        if config.get("LINK_MODE") in ("direct-hy2","reverse-hy2"):
+            port = int(config["LINK_TT_PORT"])
+            if any(split_hostport(a)[1] != port for a in ep["addresses"]):
+                die("TrustTunnel port does not match pairing configuration")
+            write_file(PIN_FILE, "10.77.0.2:%d\n" % port, 0o600)
+            print("10.77.0.2:%d (private link)" % port)
+            return 0
         ips = []
         for a in ep["addresses"]:
             host, port = split_hostport(a)
@@ -4048,14 +4092,6 @@ def build_singbox(c):
         inbound["obfs"]={"type":"salamander","password":data["obfs"]}
     cfg["inbounds"] = [inbound, next(i for i in cfg["inbounds"] if i["tag"]=="test-in")]
     proxy = next(o for o in cfg["outbounds"] if o["tag"]=="proxy")
-    # The outer HY2/WG link carries the private authenticated VLESS hop.
-    if c.get("LINK_MODE") in ("direct-hy2","reverse-hy2"):
-        import uuid
-        ident=str(uuid.UUID(c["LINK_UUID"]))
-        proxy.clear()
-        proxy.update({"type":"vless","tag":"proxy","server":"10.77.0.2","server_port":19080,
-                      "uuid":ident,"packet_encoding":"xudp"})
-        if c.get("UDP_MODE")=="block": proxy["network"]="tcp"
     proxy["routing_mark"] = HY_MARK
     rules = cfg["route"]["rules"]
     idx = next(i for i,r in enumerate(rules) if r.get("ip_cidr") and r.get("action")=="reject")
@@ -4225,17 +4261,9 @@ xrE0o8D3Rt0rPUTPW8HihQbZfeLKgjGccL6fWUKSsQ+SN/U0tWpzrXE=
 HYTR_GPG_EOF
 }
 
-
-self_update() { warn "HYTR alpha: обновление только проверенным автономным установщиком; автоматический релиз ещё не опубликован."; return 1; }
-gw_guard() { if hytr_is_hy2; then nft -f /etc/hytr-link/guard.nft; else hytr_tt_guard; fi; }
-ep_info() { if hytr_is_hy2; then printf '%s · 10.77.0.2:19080' "$(cf LINK_MODE)"; else hytr_tt_ep_info; fi; }
-gw_update_client() { if hytr_is_hy2; then note "Hysteria2 закреплена на 2.8.2"; else hytr_tt_update_client "$@"; fi; }
-
 # HYTR transport integration, experimental; shared HYT paths are exclusive.
 HYTR_LINK=/etc/hytr-link
-hytr_is_hy2() { [[ $(cf LINK_MODE) == direct-hy2 || $(cf LINK_MODE) == reverse-hy2 ]]; }
-hytr_unit() { if hytr_is_hy2; then echo hytr-transport; else echo trusttunnel-client; fi; }
-hytr_guard_table() { if hytr_is_hy2; then echo hytr_link; else echo tt_guard; fi; }
+hytr_is_link() { [[ $(cf LINK_MODE) == direct-hy2 || $(cf LINK_MODE) == reverse-hy2 ]]; }
 hytr_link_get() { python3 -c 'import json,sys; print(json.load(open("/etc/hytr-link/meta.json"))[sys.argv[1]])' "$1"; }
 hytr_link_check() { [[ -s $HYTR_LINK/meta.json ]] && systemctl is-active --quiet wg-quick@wg-hytr && systemctl is-active --quiet hytr-transport && nft list table inet hytr_link >/dev/null; }
 hytr_link_binary() {
@@ -4257,28 +4285,51 @@ hytr_link_pkgs() {
   command -v wg >/dev/null && command -v wg-quick >/dev/null || return 1
   getent group hytr-link >/dev/null || groupadd -r hytr-link || return 1
   id hytr-link >/dev/null 2>&1 || useradd -r -M -g hytr-link -s /sbin/nologin hytr-link || return 1
-  getent group hytr-exit >/dev/null || groupadd -r hytr-exit || return 1
-  id hytr-exit >/dev/null 2>&1 || useradd -r -M -g hytr-exit -s /sbin/nologin hytr-exit || return 1
-  [[ $(id -u hytr-link) != 0 && $(id -u hytr-exit) != 0 && $(id -gn hytr-link) == hytr-link && $(id -gn hytr-exit) == hytr-exit ]] || return 1
+  [[ $(id -u hytr-link) != 0 && $(id -gn hytr-link) == hytr-link ]] || return 1
   [[ -x /usr/local/bin/hytr-hysteria ]] || hytr_link_binary || return 1
-  [[ -x $SB_BIN ]] || sb_install "$SB_PINNED" || return 1
+  return 0
 }
 hytr_link_preflight() {
   local p=$1
   [[ ! -e /etc/wireguard/wg-hytr.conf && ! -e /etc/systemd/system/hytr-transport.service ]] || return 1
   local busy q
-  busy=$(ss -H -lnt 'sport = :19080') && [[ -z $busy ]] || return 1
   for q in 51820 51821 $p; do
     [[ $q != 0 ]] || continue
     busy=$(ss -H -lun "sport = :$q") && [[ -z $busy ]] || return 1
   done
   ip -j -4 route show table main | python3 -c 'import ipaddress as i,json,sys; n=i.ip_network("10.77.0.0/30"); sys.exit(any(r.get("dst") not in (None,"default") and i.ip_network(r["dst"],strict=False).overlaps(n) for r in json.load(sys.stdin)))'
 }
+hytr_overlay_firewall() {
+  local port=$1 zone proto rule
+  case $(fw_kind) in
+    ufw)
+      for proto in tcp udp; do
+        ufw allow in on wg-hytr from 10.77.0.1 to 10.77.0.2 port "$port" proto "$proto" comment hytr-overlay >>"$LOG" 2>&1 || return 1
+      done ;;
+    firewalld)
+      zone=$(firewall-cmd --get-zone-of-interface=wg-hytr 2>/dev/null) || zone=
+      [[ -n $zone && $zone != "no zone" ]] || zone=$(firewall-cmd --get-default-zone) || return 1
+      [[ $zone =~ ^[a-zA-Z0-9_-]+$ ]] || return 1
+      for proto in tcp udp; do
+        rule="rule family=\"ipv4\" source address=\"10.77.0.1/32\" destination address=\"10.77.0.2/32\" port port=\"$port\" protocol=\"$proto\" accept"
+        local scope
+        for scope in runtime permanent; do
+          local -a opts=(--zone="$zone")
+          [[ $scope != permanent ]] || opts+=(--permanent)
+          if ! firewall-cmd "${opts[@]}" --query-rich-rule="$rule" >/dev/null 2>&1; then
+            firewall-cmd "${opts[@]}" --add-rich-rule="$rule" >>"$LOG" 2>&1 || return 1
+            printf '%s|%s|%s\n' "$scope" "$zone" "$rule" >>"$HYTR_LINK/firewall" || return 1
+          fi
+        done
+      done ;;
+  esac
+}
 hytr_link_apply() {
-  local listener role port action nftbin
-  listener=$(hytr_link_get listener) && role=$(hytr_link_get role) && port=$(hytr_link_get port) || return 1
+  local listener r port tt_port action nftbin
+  [[ $(hytr_link_get schema) == 2 ]] || return 1
+  listener=$(hytr_link_get listener) && r=$(hytr_link_get role) && port=$(hytr_link_get port) && tt_port=$(hytr_link_get tt_port) || return 1
   [[ $listener == True || $listener == False ]] || return 1
-  [[ $role == "$(role)" ]] || return 1
+  [[ $r == "$(role)" && $tt_port == "$(cf LINK_TT_PORT)" ]] || return 1
   [[ $port =~ ^[0-9]{4,5}$ ]] || return 1
   action=client; [[ $listener != True ]] || action=server
   nftbin=$(command -v nft) || return 1
@@ -4293,7 +4344,7 @@ hytr_link_apply() {
   cat >/etc/systemd/system/hytr-link-guard.service <<EOF
 [Unit]
 Description=HYTR private link firewall
-Before=wg-quick@wg-hytr.service hytr-transport.service hytr-exit.service
+Before=wg-quick@wg-hytr.service hytr-transport.service
 After=firewalld.service ufw.service
 [Service]
 Type=oneshot
@@ -4328,51 +4379,12 @@ PrivateTmp=yes
 WantedBy=multi-user.target
 EOF
   "$nftbin" -c -f "$HYTR_LINK/guard.nft" || return 1
-  if [[ $role == server ]]; then
-    chown root:hytr-exit "$HYTR_LINK/exit.json" && chmod 640 "$HYTR_LINK/exit.json" || return 1
-    "$SB_BIN" check -c "$HYTR_LINK/exit.json" || return 1
-    cat >/etc/systemd/system/hytr-exit.service <<EOF
-[Unit]
-Description=HYTR private egress
-Requires=wg-quick@wg-hytr.service hytr-link-guard.service
-After=wg-quick@wg-hytr.service hytr-link-guard.service
-[Service]
-User=hytr-exit
-Group=hytr-exit
-StateDirectory=hytr-exit
-WorkingDirectory=/var/lib/hytr-exit
-ExecStart=$SB_BIN -D /var/lib/hytr-exit run -c $HYTR_LINK/exit.json
-Restart=always
-RestartSec=3
-NoNewPrivileges=yes
-ProtectSystem=strict
-ProtectHome=yes
-PrivateTmp=yes
-[Install]
-WantedBy=multi-user.target
-EOF
-  fi
   systemctl daemon-reload && systemctl enable --now hytr-link-guard.service && systemctl restart hytr-link-guard.service || return 1
   systemctl enable --now wg-quick@wg-hytr.service || return 1
   if [[ $listener == True ]]; then fw_open "$port/udp" || return 1; fi
-  if [[ $role == server ]]; then
-    # Narrow overlay allowance in addition to the mandatory independent nft guard.
-    case $(fw_kind) in
-      ufw) ufw allow in on wg-hytr from 10.77.0.1 to 10.77.0.2 port 19080 proto tcp comment hytr-overlay >>"$LOG" 2>&1 || return 1;;
-      firewalld)
-        local zone rule
-        zone=$(firewall-cmd --get-zone-of-interface=wg-hytr 2>/dev/null) || zone=
-        [[ -n $zone && $zone != "no zone" ]] || zone=$(firewall-cmd --get-default-zone) || return 1
-        rule='rule family="ipv4" source address="10.77.0.1/32" destination address="10.77.0.2/32" port port="19080" protocol="tcp" accept'
-        firewall-cmd --permanent --zone="$zone" --query-rich-rule="$rule" >/dev/null 2>&1 || firewall-cmd --permanent --zone="$zone" --add-rich-rule="$rule" >>"$LOG" 2>&1 || return 1
-        firewall-cmd --zone="$zone" --query-rich-rule="$rule" >/dev/null 2>&1 || firewall-cmd --zone="$zone" --add-rich-rule="$rule" >>"$LOG" 2>&1 || return 1;;
-    esac
-    systemctl enable --now hytr-exit.service || return 1
-  fi
+  if [[ $r == server ]]; then hytr_overlay_firewall "$tt_port" || return 1; fi
   systemctl enable --now hytr-transport.service || return 1
-  unit_up hytr-transport 10 || return 1
-  if [[ $role == server ]]; then unit_up hytr-exit 10 || return 1; fi
-  hytr_link_check
+  unit_up hytr-transport 10 && hytr_link_check
 }
 hytr_code() {
   [[ -s $HYTR_LINK/code && -t 1 ]] || { warn "Код доступен только на узле-слушателе в терминале."; return 1; }
@@ -4380,17 +4392,66 @@ hytr_code() {
   cat "$HYTR_LINK/code"
 }
 hytr_link_status() {
-  section "HYTR transport" "$(cf LINK_MODE) · $(role) · $(hytr_link_get obfs)"
-  systemctl is-active hytr-link-guard wg-quick@wg-hytr hytr-transport || true
-  [[ $(role) != server ]] || systemctl is-active hytr-exit || true
+  section "Межсерверный транспорт" "$(cf LINK_MODE direct-tt) · $(role)"
+  if ! hytr_is_link; then kv "TrustTunnel" "$(if [[ $(role) == server ]]; then dot_state trusttunnel; else dot_state trusttunnel-client; fi)"; return; fi
+  kv "Обфускация" "$(hytr_link_get obfs)"
+  kv "Внешний UDP" "$(hytr_link_get ip):$(hytr_link_get port)"
+  kv "TrustTunnel" "10.77.0.2:$(cf LINK_TT_PORT)"
+  local u
+  for u in hytr-link-guard wg-quick@wg-hytr hytr-transport; do kv "$u" "$(dot_state "$u")"; done
+  if nft list table inet hytr_link >/dev/null 2>&1; then ok "Link guard"; else err "Link guard missing"; fi
   wg show wg-hytr latest-handshakes || true
   wg show wg-hytr transfer || true
   if [[ $(role) == gateway && -s $HY_CONFIG ]]; then kv "Выход через туннель" "$(gw_exit_ip || echo недоступен)"; fi
 }
+hytr_transport_cmd() {
+  local c=${1:-status}
+  case $c in status|doctor) hytr_link_status; return;; esac
+  hytr_is_link || { note "Direct TrustTunnel: используйте основные пункты HYTR."; return 1; }
+  case $c in
+    code) hytr_code;;
+    restart) systemctl restart hytr-transport;;
+    enable|repair) hytr_link_pkgs && hytr_link_apply;;
+    stop) systemctl disable --now hytr-transport;;
+    logs) journalctl -u hytr-transport -u wg-quick@wg-hytr -u hytr-link-guard -n 60 --no-pager;;
+    components) /usr/local/bin/hytr-hysteria version; wg --version;;
+    *) err "transport status|doctor|code|restart|enable|stop|repair|logs|components"; return 1;;
+  esac
+}
+hytr_transport_menu() {
+  local c
+  while :; do
+    conf_load; banner "Межсерверный транспорт" "$(cf LINK_MODE direct-tt)"
+    mi 1 "Состояние и диагностика"
+    if hytr_is_link; then
+      mi 2 "Код подключения (слушатель)"
+      mi 3 "Перезапустить транспорт"
+      mi 4 "Запустить / восстановить"
+      mi 5 "Остановить транспорт"
+      mi 6 "Журнал транспорта"
+      mi 7 "Версии компонентов"
+    fi
+    mi 0 "Назад"; mpick c
+    case $c in
+      0|q|Q|"") return 0;;
+      1) "$BIN" transport status;;
+      2) "$BIN" transport code;;
+      3) "$BIN" transport restart;;
+      4) "$BIN" transport repair;;
+      5) yesno "Остановить межсерверный транспорт?" n && "$BIN" transport stop;;
+      6) "$BIN" transport logs;;
+      7) "$BIN" transport components;;
+      *) warn "Неизвестный пункт";;
+    esac
+    pause
+  done
+}
+hytr_outer_port() { v_port "$1" && (( 10#$1 >= 1024 && 10#$1 != 4433 && 10#$1 != 51820 && 10#$1 != 51821 )); }
+hytr_inner_port() { srv_valid_port "$1" && (( 10#$1 != 51820 && 10#$1 != 51821 && 10#$1 != outer_port )); }
 hytr_link_prepare() {
-  local action=$1 mode= obfs= ip= port= code= r
+  local action=$1 mode= obfs= ip= outer_port= tt_port= code= r
   [[ $EUID == 0 ]] || die "Нужны права root"
-  [[ ! -e $CONF && ! -e $HYTR_LINK && ! -e /etc/rp && ! -e /usr/local/sbin/rp && ! -e /usr/local/sbin/hyt && ! -e /usr/local/sbin/tt && ! -e /usr/local/sbin/tt-hy2 && ! -e /usr/local/sbin/tt-ovpn && ! -e /etc/sing-box/config.json && ! -e $TT_DIR && ! -e $TTC_DIR ]] || die "Требуется чистый VPS (Teleport допускается)"
+  [[ ! -e $CONF && ! -e $HYTR_LINK && ! -e /etc/rp && ! -e /usr/local/sbin/rp && ! -e /usr/local/sbin/hytr && ! -e /usr/local/sbin/hyt && ! -e /usr/local/sbin/tt && ! -e /usr/local/sbin/tt-hy2 && ! -e /usr/local/sbin/tt-ovpn && ! -e /etc/sing-box/config.json && ! -e $TT_DIR && ! -e $TTC_DIR ]] || die "Требуется чистый VPS (Teleport допускается)"
   [[ -d /run/systemd/system ]] || die "Требуется systemd"
   exec 8>/run/hytr-link-setup.lock
   flock -n 8 || die "Настройка уже выполняется"
@@ -4400,75 +4461,45 @@ hytr_link_prepare() {
   install -d -m 700 "$ETC" && install -d -m 755 "$STATE" && touch "$LOG" && chmod 600 "$LOG" || die "Каталоги"
   pkg_install python3 ca-certificates curl util-linux || die "Базовые зависимости"
   if [[ $action == join ]]; then
-    IFS= read -r -s -p "Pairing code: " code || return 1; echo
+    IFS= read -r -s -p "Pairing code (H2-...): " code || return 1; echo
     printf '%s' "$code" | python3 -c "$(hytr_link_python)" inspect >/dev/null || die "Неверный код"
-    port=0
+    outer_port=0
   else
     mode=$action
     choose obfs "Межсерверная обфускация" none "none|Без обфускации|" "salamander|Salamander|"
     ask ip "Публичный IPv4 этого VPS" "$(public_ip)" '^[0-9.]+$' "IPv4"
-    ask port "UDP-порт транспорта" 4444 "" "1024-65535, кроме 4433/19080/51820/51821" v_port
-    port=$((10#$port))
-    (( port >= 1024 && port != 4433 && port != 19080 && port != 51820 && port != 51821 )) || die "Недопустимый порт"
+    ask outer_port "UDP-порт межсерверного транспорта" 4444 "" "1024-65535, кроме 4433/51820/51821" hytr_outer_port
+    outer_port=$((10#$outer_port))
+    ask tt_port "Порт TrustTunnel на VPS-2 (TCP + UDP)" 8443 "" "Допустимый свободный порт, отличный от порта транспорта" hytr_inner_port
+    tt_port=$((10#$tt_port))
   fi
   hytr_link_pkgs || die "Компоненты HYTR не установлены"
-  hytr_link_preflight "$port" || die "Конфликт портов, сети 10.77.0.0/30 или существующего WG"
+  hytr_link_preflight "$outer_port" || die "Конфликт портов, сети 10.77.0.0/30 или существующего WG"
   if [[ $action == join ]]; then
     printf '%s' "$code" | python3 -c "$(hytr_link_python)" join || die "Не удалось создать конфигурацию"
     unset code
   else
-    python3 -c "$(hytr_link_python)" listen "$mode" "$obfs" "$ip" "$port" || die "Не удалось создать конфигурацию"
+    python3 -c "$(hytr_link_python)" listen "$mode" "$obfs" "$ip" "$outer_port" "$tt_port" || die "Не удалось создать конфигурацию"
   fi
-  r=$(hytr_link_get role) && mode=$(hytr_link_get mode) || die "Метаданные"
-  install -m 755 "${BASH_SOURCE[0]}" "$BIN.new" && mv -f "$BIN.new" "$BIN" || die "Установка команды"
-  conf_set EDITION hytr ROLE "$r" LINK_MODE "$mode" LINK_UUID "$(hytr_link_get uuid)" || die "Сохранение параметров"
-  if ! hytr_link_apply; then die "Транспорт не запущен. Для повторной попытки: hytr install"; fi
-  printf '\nHYTR: link services started. This does not prove end-to-end connectivity.\n'
-  if [[ $action != join ]]; then hytr_code; printf 'Second VPS: select 4 (Join by pairing code), or run bash hytr.sh join.\n'; fi
-  if [[ $r == gateway ]]; then printf 'After both VPS are ready: hytr install\n'; else printf 'Management: hytr\n'; fi
-}
-hytr_exit_menu() {
-  local c
-  while :; do
-    cls; printf '\nHYTR %s | exit | %s\n--------------------------------------------------\n' "$SELF_VERSION" "$(cf LINK_MODE)"
-    printf '1. Status\n2. Restart link\n3. Pairing code (listener only)\n4. Logs\n5. Stop\n6. Start / recover\n7. Component versions\n0. Exit\n'
-    IFS= read -r -p "Select: " c || return 0
-    case $c in
-      1) "$BIN" status;; 2) "$BIN" restart-link;; 3) "$BIN" code;; 4) "$BIN" logs;;
-      5) IFS= read -r -p "Stop egress? [y/N] " c; [[ $c != y && $c != Y ]] || "$BIN" disable;; 6) "$BIN" enable;; 7) "$BIN" components;;
-      0|q|Q|"") return 0;; *) warn "Неизвестный пункт";;
-    esac
-    pause
-  done
-}
-hytr_exit_main() {
-  [[ $EUID == 0 ]] || die "Нужны права root"
-  case ${1:-menu} in
-    menu) [[ -t 0 && -t 1 ]] && hytr_exit_menu || hytr_link_status;;
-    status|doctor) hytr_link_status;;
-    code) hytr_code;;
-    install|enable|apply) hytr_link_pkgs && hytr_link_apply || die "Не удалось применить транспорт";;
-    restart-link) systemctl restart hytr-transport hytr-exit;;
-    disable) systemctl disable --now hytr-exit hytr-transport;;
-    logs) journalctl -u hytr-transport -u hytr-exit -n 40 --no-pager;;
-    components) /usr/local/bin/hytr-hysteria version; "$SB_BIN" version; wg --version;;
-    *) die "Команды выхода: status, install, enable, disable, restart-link, code, logs, components";;
-  esac
+  r=$(hytr_link_get role) && mode=$(hytr_link_get mode) && tt_port=$(hytr_link_get tt_port) || die "Метаданные"
+  if [[ ! ${BASH_SOURCE[0]} -ef $BIN ]]; then install -m 755 "${BASH_SOURCE[0]}" "$BIN.new" && mv -f "$BIN.new" "$BIN" || die "Установка команды"; fi
+  conf_set EDITION hytr ROLE "$r" LINK_SCHEMA 2 LINK_MODE "$mode" LINK_TT_PORT "$tt_port" || die "Сохранение параметров"
+  hytr_link_apply || die "Транспорт не запущен. Для повторной попытки: hytr install"
+  ok "Службы транспорта запущены; сквозная связь ещё не подтверждена."
+  if [[ $action != join ]]; then hytr_code; note "Второй VPS: пункт 4 или bash hytr.sh join"; fi
+  exec 8>&-
+  if [[ $r == server || $action == join ]]; then
+    hytr_original_main install "$r"
+  else
+    note "После установки VPS-2: hytr install (полный мастер HYT)."
+  fi
 }
 main() {
   local c cmd=${1:-}
   case $cmd in version|--version|help|--help|-h) hytr_original_main "$@"; return;; esac
   conf_load
   if [[ $(cf EDITION) == hytr ]]; then
-    if hytr_is_hy2; then
-      if [[ $(role) == server ]]; then hytr_exit_main "$@"; return; fi
-      case $cmd in
-        code) hytr_code; return;;
-        restart-link|repin) systemctl restart hytr-transport; return;;
-        endpoint) hytr_code; return;;
-        install) hytr_link_pkgs && hytr_link_apply || die "Не удалось запустить транспорт";;
-      esac
-    fi
+    if hytr_is_link && [[ $(cf LINK_SCHEMA) != 2 ]]; then die "Старая alpha.1 несовместима с новой схемой; требуется чистая установка обоих VPS."; fi
     hytr_original_main "$@"; return
   fi
   if [[ -e $CONF || -e /usr/local/sbin/hyt || -e /etc/rp || -e /usr/local/sbin/rp || -e $HYTR_LINK ]]; then die "Обнаружена существующая установка. HYTR требует отдельный VPS."; fi
@@ -4478,27 +4509,30 @@ main() {
   fi
   if [[ $cmd == install || ( -z $cmd && -t 0 && -t 1 ) ]]; then
     [[ $EUID == 0 ]] || die "Нужны права root"
-    if [[ -t 0 ]]; then
-      printf '\nHYTR %s | EXPERIMENTAL\n--------------------------------------------------\n' "$SELF_VERSION"
-      printf '1. Direct TrustTunnel (H2/H3)   - VPS-2 first\n2. Reverse Hysteria2           - VPS-1 first\n3. Direct Hysteria2            - VPS-2 first\n4. Join by pairing code         - second VPS\n0. Exit\n'
-      IFS= read -r -p "Select [1]: " c || return 0
-      case $c in ""|1) c=direct-tt;; 2) c=reverse-hy2;; 3) c=direct-hy2;; 4) c=join;; 0) c=exit;; esac
+    if [[ -t 0 && -z ${2:-} ]]; then
+      banner "Hysteria2 + TrustTunnel + Reverse" "HYTR $SELF_VERSION · experimental"
+      mi 1 "Direct TrustTunnel" "HYT: VPS-2 first"
+      mi 2 "Reverse interserver link" "VPS-1 first"
+      mi 3 "Direct interserver link" "VPS-2 first"
+      mi 4 "Join by pairing code" "second VPS"
+      mi 0 "Exit"
+      mpick c
       case $c in
-        direct-tt) hytr_original_main install "${2:-}";;
-        reverse-hy2|direct-hy2|join) hytr_link_prepare "$c";;
-        exit) return 0;;
-        *) return 1;;
+        1|"") hytr_original_main install;;
+        2) hytr_link_prepare reverse-hy2;;
+        3) hytr_link_prepare direct-hy2;;
+        4) hytr_link_prepare join;;
+        0|q|Q) return 0;;
+        *) err "Invalid choice"; return 1;;
       esac
-    else
-      hytr_original_main "$@"
-    fi
+    else hytr_original_main "$@"; fi
   else hytr_original_main "$@"; fi
 }
 
 hytr_link_python() {
   cat <<'HYTR_LINK_PY_EOF'
 #!/usr/bin/env python3
-"""HYTR alpha: pairing token and role-specific configuration generator."""
+"""HYTR v2 pairing and private transport, no application-proxy replacement."""
 import base64, hashlib, hmac, ipaddress, json, os, pathlib, re, secrets, struct, subprocess, sys, uuid
 D = pathlib.Path("/etc/hytr-link")
 NET = ipaddress.IPv4Network("10.77.0.0/30")
@@ -4512,31 +4546,32 @@ def address(s):
         raise ValueError("A public IPv4 listener address is required")
     return a
 
-def encode(mode, obfs, ip, port, seed, pin):
+def encode(mode, obfs, ip, port, seed, pin, tt_port=8443):
     if mode not in ("direct-hy2","reverse-hy2") or obfs not in ("none","salamander"):
         raise ValueError("Invalid mode")
     if type(port) is not int or not 1024<=port<=65535 or port in (4433,PORT,WG,FWD):
         raise ValueError("Invalid transport port")
+    if type(tt_port) is not int or not 1<=tt_port<=65535 or tt_port in (80,8008,1987,WG,FWD,port): raise ValueError("Invalid TrustTunnel port")
     if len(seed)!=16 or len(pin)!=32: raise ValueError("Invalid key size")
     flags=4+(mode=="reverse-hy2")+2*(obfs=="salamander")
-    raw=struct.pack("!B4sH16s32s",flags,address(ip).packed,port,seed,pin)
+    raw=struct.pack("!B4sH16s32sH",flags,address(ip).packed,port,seed,pin,tt_port)
     # Detect accidental transcription errors; this is not authentication.
     raw+=hashlib.sha256(raw).digest()[:2]
-    return "H1-"+base64.urlsafe_b64encode(raw).decode().rstrip("=")
+    return "H2-"+base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
 def decode(token):
-    if not re.fullmatch(r"H1-[A-Za-z0-9_-]{76}",token): raise ValueError("Invalid pairing code")
-    raw=base64.b64decode(token[3:],altchars=b"-_",validate=True)
-    if len(raw)!=57 or hashlib.sha256(raw[:-2]).digest()[:2]!=raw[-2:]:
+    if not re.fullmatch(r"H2-[A-Za-z0-9_-]{79}",token): raise ValueError("Invalid pairing code")
+    raw=base64.b64decode(token[3:]+"=",altchars=b"-_",validate=True)
+    if len(raw)!=59 or hashlib.sha256(raw[:-2]).digest()[:2]!=raw[-2:]:
         raise ValueError("Pairing code checksum mismatch")
-    f,ip,p,seed,pin=struct.unpack("!B4sH16s32s",raw[:-2])
+    f,ip,p,seed,pin,tt_port=struct.unpack("!B4sH16s32sH",raw[:-2])
     if f not in range(4,8): raise ValueError("Unsupported code version")
-    result=("reverse-hy2" if f&1 else "direct-hy2","salamander" if f&2 else "none",str(ipaddress.IPv4Address(ip)),p,seed,pin)
+    result=("reverse-hy2" if f&1 else "direct-hy2","salamander" if f&2 else "none",str(ipaddress.IPv4Address(ip)),p,seed,pin,tt_port)
     if encode(*result)!=token: raise ValueError("Invalid pairing code")
     return result
 
 def material(seed,label):
-    return hmac.digest(seed,("hytr-v1/"+label).encode(),"sha256")
+    return hmac.digest(seed,("hytr-v2/"+label).encode(),"sha256")
 
 def key(seed,label):
     return base64.b64encode(material(seed,label)).decode()
@@ -4544,13 +4579,12 @@ def key(seed,label):
 def pub(k):
     return subprocess.check_output(["wg","pubkey"],input=k+"\n",text=True).strip()
 
-def render(token,listener,uid=0):
-    mode,obfs,ip,port,seed,pin=decode(token)
+def render(token,listener):
+    mode,obfs,ip,port,seed,pin,tt_port=decode(token)
     role=("gateway" if mode=="reverse-hy2" else "server") if listener else ("server" if mode=="reverse-hy2" else "gateway")
     local,peer=(GW,EXIT) if role=="gateway" else (EXIT,GW)
     other="server" if role=="gateway" else "gateway"
     mykey,peerkey=key(seed,"wg/"+role),key(seed,"wg/"+other)
-    ident=str(uuid.UUID(bytes=material(seed,"vless")[:16],version=4))
     wg=f"[Interface]\nAddress = {local}/30\nListenPort = {WG}\nPrivateKey = {mykey}\nMTU = 1280\nTable = off\n\n[Peer]\nPublicKey = {pub(peerkey)}\nPresharedKey = {key(seed,'wg/psk')}\nAllowedIPs = {peer}/32\n"
     auth=material(seed,"hy2/auth").hex()
     if listener:
@@ -4569,28 +4603,17 @@ table inet hytr_link {{
  chain input {{
   type filter hook input priority -10; policy accept;
   iifname != "lo" udp dport {{ {WG}, {FWD} }} drop
-  iifname != "wg-hytr" tcp dport {PORT} drop
-  iifname "wg-hytr" ip saddr {peer} ip daddr {local} ct state established,related accept
 """
-    if role=="server": guard+=f'  iifname "wg-hytr" ip saddr {peer} ip daddr {local} tcp dport {PORT} accept\n'
-    guard+='  iifname "wg-hytr" drop\n }\n chain forward {\n  type filter hook forward priority -10; policy accept;\n  iifname "wg-hytr" drop\n  oifname "wg-hytr" drop\n }\n'
     if role=="server":
-        if uid<=0: raise ValueError("Exit service must use non-root UID")
-        guard+=f''' chain output {{
-  type filter hook output priority -10; policy accept;
-  meta skuid {uid} oifname "wg-hytr" ip daddr {peer} ct state established,related accept
-  meta skuid {uid} meta nfproto ipv6 reject
-  meta skuid {uid} fib daddr type local reject
-  meta skuid {uid} ip daddr {{ {", ".join(PRIVATE)} }} reject
- }}
+        # Public TT traffic is not required in link mode. Preserve loopback health checks.
+        guard+=f'''  iifname != {{ "lo", "wg-hytr" }} tcp dport {tt_port} drop
+  iifname != {{ "lo", "wg-hytr" }} udp dport {tt_port} drop
+  iifname "wg-hytr" ip saddr {peer} ip daddr {local} tcp dport {tt_port} accept
+  iifname "wg-hytr" ip saddr {peer} ip daddr {local} udp dport {tt_port} accept
 '''
-    guard+="}\n"
-    proxy={"log":{"level":"warn"},"dns":{"servers":[{"type":"udp","tag":"dns-exit","server":"9.9.9.9"}],
-        "strategy":"ipv4_only","final":"dns-exit"},"inbounds":[{"type":"vless","tag":"overlay","listen":EXIT,
-        "listen_port":PORT,"users":[{"uuid":ident}]}],"outbounds":[{"type":"direct","tag":"direct"}],
-        "route":{"rules":[{"ip_version":6,"action":"reject"},{"ip_cidr":PRIVATE,"action":"reject"}],
-        "default_domain_resolver":"dns-exit","final":"direct"}}
-    return dict(mode=mode,obfs=obfs,role=role,listener=listener,ip=ip,port=port,uuid=ident,local=local,peer=peer),wg,hy,guard,proxy
+    guard+=f'  iifname "wg-hytr" ip saddr {peer} ip daddr {local} ct state established,related accept\n'
+    guard+='  iifname "wg-hytr" drop\n }\n chain forward {\n  type filter hook forward priority -10; policy accept;\n  iifname "wg-hytr" drop\n  oifname "wg-hytr" drop\n }\n}\n'
+    return dict(schema=2,mode=mode,obfs=obfs,role=role,listener=listener,ip=ip,port=port,tt_port=tt_port,local=local,peer=peer),wg,hy,guard
 
 def write(p,s):
     p.write_text(s,encoding="utf-8")
@@ -4600,29 +4623,28 @@ def main():
     os.umask(0o077)
     action=sys.argv[1]
     if action=="inspect":
-        print(json.dumps(decode(sys.stdin.read().strip())[:4]));return
+        v=decode(sys.stdin.read().strip())
+        print(json.dumps({"mode":v[0],"obfs":v[1],"ip":v[2],"port":v[3],"tt_port":v[6]}));return
     if D.exists(): raise ValueError("Existing HYTR link state; refusing to overwrite")
-    stage=pathlib.Path("/etc/hytr-link.new")
+    stage=pathlib.Path(str(D)+".new")
     stage.mkdir(mode=0o700)
     try:
         if action=="listen":
-            mode,obfs,ip,port=sys.argv[2:6]
+            mode,obfs,ip,port,tt_port=sys.argv[2:7]
             subprocess.run(["openssl","req","-new","-x509","-newkey","ec","-pkeyopt","ec_paramgen_curve:prime256v1",
               "-nodes","-days","1825","-subj","/CN=hytr.local","-addext","subjectAltName=DNS:hytr.local",
               "-keyout",str(stage/"key.pem"),"-out",str(stage/"cert.pem")],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             der=subprocess.check_output(["openssl","x509","-in",str(stage/"cert.pem"),"-outform","DER"])
-            token=encode(mode,obfs,ip,int(port),secrets.token_bytes(16),hashlib.sha256(der).digest())
+            token=encode(mode,obfs,ip,int(port),secrets.token_bytes(16),hashlib.sha256(der).digest(),int(tt_port))
             listener=True
         elif action=="join":
             token=sys.stdin.read().strip();decode(token);listener=False
         else: raise ValueError("Invalid operation")
-        uid=int(subprocess.check_output(["id","-u","hytr-exit"],text=True))
-        meta,wg,hy,guard,proxy=render(token,listener,uid)
+        meta,wg,hy,guard=render(token,listener)
         write(stage/"meta.json",json.dumps(meta))
         write(stage/"wg.conf",wg)
         write(stage/"hysteria.json",json.dumps(hy,indent=2))
         write(stage/"guard.nft",guard)
-        if meta["role"]=="server": write(stage/"exit.json",json.dumps(proxy,indent=2))
         if listener: write(stage/"code",token+"\n")
         stage.rename(D)
     except BaseException:
