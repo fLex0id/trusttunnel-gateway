@@ -1,0 +1,98 @@
+# HYTR-specific installation interface. No interactive input is recorded.
+HYTR_INSTALL_LOG=
+hytr_event() {
+  [[ -n $HYTR_INSTALL_LOG ]] || return 0
+  printf '%s [%s] %s\n' "$(date -Is)" "$1" "$2" >>"$HYTR_INSTALL_LOG"
+}
+hytr_install_start() {
+  [[ -z $HYTR_INSTALL_LOG ]] || return 0
+  local base=/var/log/hytr/install
+  install -d -m 700 "$base" || die "Не удалось создать каталог журналов"
+  HYTR_INSTALL_LOG=$(umask 077; mktemp "$base/$(date +%Y%m%d-%H%M%S)-XXXXXX.log") || die "Не удалось создать журнал установки"
+  chmod 600 "$HYTR_INSTALL_LOG" || die "Не удалось защитить журнал установки"
+  LOG=$HYTR_INSTALL_LOG
+  hytr_event INFO "HYTR $SELF_VERSION: начало установки"
+  hytr_event INFO "Система: $(uname -m)"
+  trap 'rc=$?; hytr_event INFO "Завершение процесса, код $rc"; if (( rc )); then printf "\n  Установка не завершена. Журнал: %s\n" "$HYTR_INSTALL_LOG" >&2; fi' EXIT
+  note "Журнал этого запуска: $HYTR_INSTALL_LOG"
+}
+hytr_install_intro() {
+  local mode=$1 action=$2
+  section "Порядок установки"
+  case $mode in
+    reverse-hy2)
+      note "1. VPS-1: подготовьте транспорт и получите код сопряжения."
+      note "2. VPS-2: выберите пункт 4, введите код, установите TrustTunnel и получите ключ."
+      note "3. VPS-1: выполните hytr install и введите ключ TrustTunnel." ;;
+    direct-hy2)
+      note "1. VPS-2: подготовьте транспорт и получите код сопряжения, установите TrustTunnel."
+      note "2. VPS-1: выберите пункт 4, введите код и ключ TrustTunnel, настройте шлюз." ;;
+    *)
+      note "1. VPS-2: установите TrustTunnel и получите ключ для шлюза (hytr key ИМЯ)."
+      note "2. VPS-1: установите Hysteria2-шлюз и введите ключ TrustTunnel." ;;
+  esac
+  note "Текущий этап: $action"
+  hytr_event INFO "Режим: $mode; этап: $action"
+}
+hytr_welcome() {
+  local r
+  r=$(role)
+  # Link preparation already printed its own scenario; do not repeat it.
+  if [[ ${HYTR_INTRO_SHOWN:-0} == 1 ]]; then
+    section "Настройка приложения" "Роль: $(if [[ $r == server ]]; then echo 'VPS-2 — TrustTunnel'; else echo 'VPS-1 — Hysteria2'; fi)"
+  elif [[ $r == server ]]; then
+    hytr_install_intro "$(cf LINK_MODE direct-tt)" "VPS-2 — настройка TrustTunnel"
+  elif [[ $r == gateway ]]; then
+    hytr_install_intro "$(cf LINK_MODE direct-tt)" "VPS-1 — настройка Hysteria2"
+  else
+    hytr_install_intro direct-tt "Выбор роли VPS"
+  fi
+}
+hytr_initial_menu() {
+  banner "HYTR $SELF_VERSION" "Hysteria2 · TrustTunnel · Reverse Proxy"
+  section "Мастер установки" "Выберите способ соединения между серверами."
+  mhead "Новая установка"
+  mi 1 "Direct TrustTunnel"
+  note "     Прямое соединение без дополнительного транспорта"
+  note "     Начните с VPS-2"
+  mi 2 "Reverse interserver link"
+  note "     Обратное межсерверное соединение"
+  note "     Начните с VPS-1"
+  mi 3 "Direct interserver link"
+  note "     Прямое соединение через межсерверный транспорт"
+  note "     Начните с VPS-2"
+  mhead "Продолжение установки"
+  mi 4 "Join by pairing code"
+  note "     Подключить второй VPS по полученному коду"
+  echo
+  mi 0 "Выход"
+  rule
+}
+hytr_install_memo() {
+  section "Что делать дальше"
+  case $(role) in
+    gateway)
+      if [[ ${1:-} == pairing ]]; then
+        note "На VPS-2: запустите установщик, выберите пункт 4, введите код сопряжения."
+        note "После установки VPS-2 вернитесь сюда и выполните: hytr install"
+        note "Код сопряжения можно показать повторно: hytr transport code"
+      else
+        note "Импортируйте ссылку Hysteria2 в клиентское приложение и проверьте доступ."
+        note "hytr list — список клиентов; hytr show ИМЯ — ссылка клиента"
+      fi ;;
+    server)
+      note "Сохраните ключ TrustTunnel для VPS-1: hytr key ИМЯ"
+      if [[ $(cf LINK_MODE) == direct-hy2 ]]; then
+        note "На VPS-1: пункт 4, затем код сопряжения и ключ TrustTunnel."
+        note "Показать код снова: hytr transport code"
+      else
+        note "На VPS-1: hytr install, затем ключ TrustTunnel."
+      fi
+      note "hytr users — пользователи; hytr key ИМЯ — ключ шлюза" ;;
+  esac
+  note "hytr — меню; hytr status — состояние; hytr doctor — диагностика"
+  note "hytr logs — текущий журнал; hytr cert status — сертификат"
+  if hytr_is_link; then note "hytr transport status — состояние межсерверного транспорта"; fi
+  if [[ -n $HYTR_INSTALL_LOG ]]; then note "Журнал установки: $HYTR_INSTALL_LOG"; fi
+  hytr_event INFO "Этап завершён: $(role); ${1:-application}"
+}
