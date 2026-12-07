@@ -29,7 +29,7 @@ echo "Reserved port and range validation: OK"
   PORT=8443
   srv_preflight_ports
   printf '%s\n' 'tcp 80' 'tcp 8443' 'udp 8443' >"$d/expected-ports"
-  cmp "$d/expected-ports" "$d/foreign-ports"
+  [[ $(cat "$d/expected-ports") == "$(cat "$d/foreign-ports")" ]]
   CFG=([PORT]=8443)
   srv_nginx_main | grep -F 'return 301 https://$host:8443$request_uri;' >/dev/null
   CFG=([PORT]=443)
