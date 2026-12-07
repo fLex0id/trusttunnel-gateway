@@ -96,3 +96,36 @@ hytr_install_memo() {
   if [[ -n $HYTR_INSTALL_LOG ]]; then note "Журнал установки: $HYTR_INSTALL_LOG"; fi
   hytr_event INFO "Этап завершён: $(role); ${1:-application}"
 }
+
+# Only safe headings and operation labels are duplicated. The input stream,
+# show_user/show_key, QR codes and pairing output are deliberately not captured.
+section() {
+  hytr_event INFO "$1"
+  hytr_original_section "$@"
+}
+run() {
+  local label=$1 rc=0
+  hytr_event INFO "Начало: $label"
+  hytr_original_run "$@" || rc=$?
+  if (( rc == 0 )); then hytr_event OK "$label"; else hytr_event ERROR "$label (код $rc)"; fi
+  return "$rc"
+}
+die() {
+  hytr_event ERROR "$*"
+  hytr_original_die "$@"
+}
+pkg_install() {
+  if [[ -z $HYTR_INSTALL_LOG ]]; then hytr_original_pkg_install "$@"; return; fi
+  local rc=0
+  note "Проверка и установка системных пакетов..."
+  hytr_event INFO "Пакеты: $*"
+  hytr_original_pkg_install "$@" >>"$LOG" 2>&1 || rc=$?
+  if (( rc == 0 )); then
+    hytr_event OK "Системные пакеты готовы"
+    ok "Системные пакеты готовы"
+  else
+    hytr_event ERROR "Пакетный менеджер завершился с кодом $rc"
+    err "Не удалось установить пакеты; журнал: $LOG"
+  fi
+  return "$rc"
+}
