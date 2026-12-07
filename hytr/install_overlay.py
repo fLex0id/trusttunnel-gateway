@@ -8,7 +8,7 @@ def apply(s):
             raise RuntimeError("HYTR install overlay mismatch: "+old[:100])
         s=s.replace(old,new,1)
     # Keep public function names used by existing regression fixtures.
-    s,n=re.subn(r"(?ms)^hy_welcome\(\) \{\n.*?^\}", "hy_welcome() { hytr_welcome; }", s)
+    s,n=re.subn(r"(?ms)^hy_welcome\(\) \{\n.*?^\}", "hy_welcome() { hytr_welcome \"$@\"; }", s)
     assert n==1
     rep('section() { printf', 'hytr_original_section() { printf')
     rep('run() {\n  local msg=', 'hytr_original_run() {\n  local msg=')
@@ -21,6 +21,11 @@ def apply(s):
     rep('  if [[ $cmd == menu ]]; then\n    [[ $(cf EDITION) == hytr ]]', '  if [[ $cmd == install ]]; then hytr_install_start; fi\n  if [[ $cmd == menu ]]; then\n    [[ $(cf EDITION) == hytr ]]')
     rep('    logs) tail -n 60 "$LOG" ;;','    logs) if [[ $r == install ]]; then hytr_install_log_latest; else tail -n 60 "$LOG"; fi ;;')
     rep('  ok "Сайт «${DECOY_INFO#* }» готов — $(theme_name "${DECOY_INFO%% *}")"','  ok "Сайт готов — $(theme_name "$(cf THEME random)")"')
+    rep('    hy_welcome\n    pkg_install python3 ca-certificates', '    hy_welcome "$r"\n    pkg_install python3 ca-certificates')
+    rep('    hytr_link_pkgs && hytr_link_apply || die "Link setup failed; retry install or use transport repair"',
+        '    section "Проверка межсерверного транспорта"\n    hytr_link_pkgs && hytr_link_apply >>"$LOG" 2>&1 || die "Транспорт не готов; повторите install или hytr transport repair"\n    ok "Межсерверные службы готовы"')
+    rep('  UI_STEP=$((UI_STEP + 1))\n  printf', '  UI_STEP=$((UI_STEP + 1))\n  hytr_event INFO "Шаг $UI_STEP/$UI_STEPS: $*"\n  printf')
+    rep('    yesno "Вернуться к выбору сертификата?" y || die', '    hytr_event ERROR "TLS Hysteria2: источник не прошёл проверку"\n    yesno "Вернуться к выбору сертификата?" y || die')
     # Only the server certificate paths are extended. Application ingress and
     # every transport, firewall guard, endpoint pin, and client binary stay intact.
     rep('cert_dir() { echo "$ETC/certs/$(srv_domain)"; }','cert_dir() { hytr_srv_cert_dir; }')
@@ -38,9 +43,10 @@ def apply(s):
         '  if hytr_srv_uses_webroot; then ok "Проверка портов 80/tcp и $PORT tcp+udp завершена"; else ok "Проверка порта $PORT tcp+udp завершена; TCP/80 для сертификата не нужен"; fi')
     rep('  srv_preflight_ports\n  srv_questions','  srv_questions\n  srv_preflight_ports')
     rep('srv_install() {\n  steps 7','''srv_install() {
-  local HYTR_SRV_CERT_MODE= HYTR_SRV_SOURCE= HYTR_SRV_KEY= HYTR_SRV_STAGE= ACME_CLIENT_OVERRIDE=${ACME_CLIENT:-}
+  local HYTR_SRV_CERT_MODE=${HYTR_SERVER_CERT_MODE:-} HYTR_SRV_SOURCE= HYTR_SRV_KEY= HYTR_SRV_STAGE= ACME_CLIENT_OVERRIDE=${ACME_CLIENT:-}
   local old_client old_dir old_source old_pem old_key
   if [[ ${CERT_SELF_SIGNED:-0} == 1 ]]; then HYTR_SRV_CERT_MODE=self; fi
+  case $HYTR_SRV_CERT_MODE in ""|teleport|external|acme|certbot|self) ;; *) die "Недопустимый HYTR_SERVER_CERT_MODE" ;; esac
   old_client=$(cf CERT_CLIENT); old_dir=$(cf HYTR_SERVER_CERT_DIR); old_source=$(cf HYTR_SERVER_TP_SOURCE)
   old_pem=$(cf HYTR_SERVER_PEM_CERT); old_key=$(cf HYTR_SERVER_PEM_KEY)
   steps 7''')
