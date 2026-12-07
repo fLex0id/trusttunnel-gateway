@@ -7,12 +7,12 @@
 На каждом VPS (от root):
 
 ```bash
-curl -fLO https://github.com/fLex0id/trusttunnel-gateway/releases/download/hyt-v1.2.2/hyt.sh
-curl -fLO https://github.com/fLex0id/trusttunnel-gateway/releases/download/hyt-v1.2.2/hyt.sh.sha256
+curl -fLO https://github.com/fLex0id/trusttunnel-gateway/releases/download/hyt-v1.2.3/hyt.sh
+curl -fLO https://github.com/fLex0id/trusttunnel-gateway/releases/download/hyt-v1.2.3/hyt.sh.sha256
 sha256sum -c hyt.sh.sha256 && bash hyt.sh install
 ```
 
-Сначала выберите server на зарубежном VPS (если TrustTunnel уже работает, оставьте его без изменений). Создайте пользователя gw. На шлюзе поддерживаются `ttgw:` (команды `tt key gw` или `hyt key gw`), стандартная статическая ссылка `tt://`, путь к TOML или ручной ввод по Enter. Ссылки только с подпиской не поддерживаются; статические параметры подписки импортируются без её обновления. Проверка TLS обязательна. Затем выберите gateway на внутреннем VPS, укажите FQDN, UDP/4433, режим и источник сертификата. TCP/443 и UDP/443 не открываются шлюзом.
+Сначала выберите server на зарубежном VPS (если TrustTunnel уже работает, оставьте его без изменений). Перед проверкой портов выберите порт TrustTunnel (TCP и UDP, по умолчанию 443; например 8443). Порты 80, 8008 и 1987 зарезервированы для ACME и внутренних служб. При неинтерактивной установке задайте `PORT=8443`. Порт автоматически входит в ключ шлюза. Создайте пользователя gw. На шлюзе поддерживаются `ttgw:` (команды `tt key gw` или `hyt key gw`), стандартная статическая ссылка `tt://`, путь к TOML или ручной ввод по Enter. Ссылки только с подпиской не поддерживаются; статические параметры подписки импортируются без её обновления. Проверка TLS обязательна. Затем выберите gateway на внутреннем VPS, укажите FQDN, UDP/4433, режим и источник сертификата. TCP/443 и UDP/443 не открываются шлюзом.
 
 `hyt show phone` — URI, `hyt qr phone` — локальный QR. `hyt obfs none` / `hyt obfs salamander` — смена режима; обновите профиль на клиенте.
 

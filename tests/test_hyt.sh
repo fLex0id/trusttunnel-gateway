@@ -12,6 +12,30 @@ if hy_valid_port 443; then exit 1; fi
 if hy_valid_port 0443; then exit 1; fi
 if hy_valid_port 65536; then exit 1; fi
 echo "Reserved port and range validation: OK"
+(
+  CFG=()
+  unset PORT
+  srv_select_port </dev/null
+  [[ $PORT == 443 ]]
+  PORT=08443 srv_select_port </dev/null
+  [[ $(PORT=08443; srv_select_port >/dev/null; echo "$PORT") == 8443 ]]
+  for p in 0 65536 80 080 8008 1987 bad; do
+    if srv_valid_port "$p"; then echo "Invalid foreign port accepted: $p"; exit 1; fi
+  done
+  srv_valid_port 443
+  srv_valid_port 8443
+  [[ $(srv_port_suffix 443) == "" && $(srv_port_suffix 8443) == :8443 ]]
+  port_users(){ printf '%s %s\n' "$1" "$2" >>"$d/foreign-ports"; [[ $2 != 443 ]] || echo teleport; }
+  PORT=8443
+  srv_preflight_ports
+  printf '%s\n' 'tcp 80' 'tcp 8443' 'udp 8443' >"$d/expected-ports"
+  cmp "$d/expected-ports" "$d/foreign-ports"
+  CFG=([PORT]=8443)
+  srv_nginx_main | grep -F 'return 301 https://$host:8443$request_uri;' >/dev/null
+  CFG=([PORT]=443)
+  srv_nginx_main | grep -F 'return 301 https://$host$request_uri;' >/dev/null
+)
+echo "Foreign port selection, validation, preflight and redirect: OK"
 # Firewall manager command harness: no actual changes on the runner.
 fw_kind(){ echo firewalld; }
 firewall-cmd() {

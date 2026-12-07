@@ -28,6 +28,7 @@ py_install || exit 1
 case $2 in
   import) hy_import || exit 1 ;;
   welcome) hy_welcome ;;
+  foreign-port) unset PORT; srv_select_port; printf '%s\n' "$PORT" >"$ETC/selected-port" ;;
   delete)
     py hy init alpha beta 123 || exit 1
     # Stub only the mutating child command. The displayed registry and prompt are real.
@@ -86,6 +87,11 @@ if __name__=="__main__":
         ep=json.loads((path/"endpoint.json").read_text())
         assert ep["username"]=="manual" and ep["addresses"]==["vpn.example.test:8443"]
         session(path,[("Порядок установки".encode(),None)],mode="welcome")
+        port_prompt="Порт TrustTunnel (TCP + UDP)".encode()
+        session(path,[(port_prompt,b"80\n"),(port_prompt,b"8443\n")],mode="foreign-port")
+        assert (path/"selected-port").read_text().strip()=="8443"
+        session(path,[(port_prompt,b"\n")],mode="foreign-port")
+        assert (path/"selected-port").read_text().strip()=="443"
         session(path,[(b"123",None),(b"alpha",None),(b"beta",None),
                       ("Выбор".encode(),b"99999999999999999999\n"),
                       ("Выбор".encode(),b"03\n"),("Удалить beta?".encode(),b"n\n")],mode="delete")
