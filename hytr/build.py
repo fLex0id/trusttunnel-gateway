@@ -129,7 +129,7 @@ User=ttclient''')
     rep("SELF_VERSION="+ver, "SELF_VERSION="+ver+"\nHYTR_TTC_HASH_X86_64="+hashes.get("x86_64","")+"\nHYTR_TTC_HASH_AARCH64="+hashes.get("aarch64",""))
     rep('    write_file(os.path.join(out, "trusttunnel_client.toml"), "\\n".join(lines), 0o640)', '''    if c.get("LINK_MODE") in ("direct-hy2","reverse-hy2"):
         lines.insert(-1, 'bound_if = "wg-hytr"')
-    write_file(os.path.join(out, "trusttunnel_client.toml"), "\\\\n".join(lines), 0o640)''')
+    write_file(os.path.join(out, "trusttunnel_client.toml"), "\\n".join(lines), 0o640)''')
     rep('gw_stage() {\n  local s=$1', '''gw_stage() {
   local s=$1
   if hytr_is_link; then hytr_client_prepare || return 1; fi''')
