@@ -18,7 +18,6 @@ def apply(s):
         '      choose r "Роль этого VPS" server "server|VPS-2 — зарубежный сервер TrustTunnel|первый этап Direct TrustTunnel" "gateway|VPS-1 — шлюз Hysteria2|после получения ключа с VPS-2" "exit|Выход|"')
     rep('    install) if [[ $(role) == server ]]; then srv_install; else gw_install; fi ;;',
         '    install) hytr_event INFO "Роль: $(role); режим: $(cf LINK_MODE direct-tt)"\n      if [[ $(role) == server ]]; then srv_install; else gw_install; fi\n      local install_rc=$?\n      if (( install_rc == 0 )); then hytr_install_memo; fi\n      return "$install_rc" ;;')
-    rep('  section "2. Подготовка системы"\n  ensure_swap', '  section "2. Подготовка системы"\n  ensure_swap')
     # Only the server certificate paths are extended. Application ingress and
     # every transport, firewall guard, endpoint pin, and client binary stay intact.
     rep('cert_dir() { echo "$ETC/certs/$(srv_domain)"; }','cert_dir() { hytr_srv_cert_dir; }')
@@ -48,12 +47,12 @@ def apply(s):
       choose ACME_CLIENT "" "$ac" "acme|acme.sh|лёгкая, без лишних пакетов · рекомендуется" "certbot|certbot|официальный клиент Let's Encrypt"
     fi
 ''','')
-    rep('  [[ $PORT == 443 ]] || warn "Порт $PORT: проверка Let\\'s Encrypt всё равно идёт через 80/tcp"',
+    rep('  [[ $PORT == 443 ]] || warn "Порт $PORT: проверка Let\'s Encrypt всё равно идёт через 80/tcp"',
         '''  if [[ ${CERT_SELF_SIGNED:-0} != 1 ]]; then
     hytr_srv_choose_cert || die "Не удалось подготовить сертификат"
     if hytr_srv_uses_webroot && [[ $PORT != 443 ]]; then warn "Проверка Let's Encrypt идёт через 80/tcp"; fi
   fi''')
-    rep('  else kv "Сертификат" "Let\\'s Encrypt · $([[ $ACME_CLIENT == certbot ]] && echo certbot || echo acme.sh)${EMAIL:+ · $EMAIL}"; fi',
+    rep('  else kv "Сертификат" "Let\'s Encrypt · $([[ $ACME_CLIENT == certbot ]] && echo certbot || echo acme.sh)${EMAIL:+ · $EMAIL}"; fi',
         '''  else
     case $HYTR_SRV_CERT_MODE in
       teleport) kv "Сертификат" "Teleport ACME" ;;
