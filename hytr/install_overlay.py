@@ -18,6 +18,9 @@ def apply(s):
         '      choose r "Роль этого VPS" server "server|VPS-2 — зарубежный сервер TrustTunnel|первый этап Direct TrustTunnel" "gateway|VPS-1 — шлюз Hysteria2|после получения ключа с VPS-2" "exit|Выход|"')
     rep('    install) if [[ $(role) == server ]]; then srv_install; else gw_install; fi ;;',
         '    install) hytr_event INFO "Роль: $(role); режим: $(cf LINK_MODE direct-tt)"\n      if [[ $(role) == server ]]; then srv_install; else gw_install; fi\n      local install_rc=$?\n      if (( install_rc == 0 )); then hytr_install_memo; fi\n      return "$install_rc" ;;')
+    rep('  if [[ $cmd == menu ]]; then\n    [[ $(cf EDITION) == hytr ]]', '  if [[ $cmd == install ]]; then hytr_install_start; fi\n  if [[ $cmd == menu ]]; then\n    [[ $(cf EDITION) == hytr ]]')
+    rep('    logs) tail -n 60 "$LOG" ;;','    logs) if [[ $r == install ]]; then hytr_install_log_latest; else tail -n 60 "$LOG"; fi ;;')
+    rep('  ok "Сайт «${DECOY_INFO#* }» готов — $(theme_name "${DECOY_INFO%% *}")"','  ok "Сайт готов — $(theme_name "$(cf THEME random)")"')
     # Only the server certificate paths are extended. Application ingress and
     # every transport, firewall guard, endpoint pin, and client binary stay intact.
     rep('cert_dir() { echo "$ETC/certs/$(srv_domain)"; }','cert_dir() { hytr_srv_cert_dir; }')
@@ -37,6 +40,7 @@ def apply(s):
     rep('srv_install() {\n  steps 7','''srv_install() {
   local HYTR_SRV_CERT_MODE= HYTR_SRV_SOURCE= HYTR_SRV_KEY= HYTR_SRV_STAGE= ACME_CLIENT_OVERRIDE=${ACME_CLIENT:-}
   local old_client old_dir old_source old_pem old_key
+  if [[ ${CERT_SELF_SIGNED:-0} == 1 ]]; then HYTR_SRV_CERT_MODE=self; fi
   old_client=$(cf CERT_CLIENT); old_dir=$(cf HYTR_SERVER_CERT_DIR); old_source=$(cf HYTR_SERVER_TP_SOURCE)
   old_pem=$(cf HYTR_SERVER_PEM_CERT); old_key=$(cf HYTR_SERVER_PEM_KEY)
   steps 7''')
