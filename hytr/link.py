@@ -16,9 +16,9 @@ def address(s):
 def encode(mode, obfs, ip, port, seed, pin, tt_port=8443):
     if mode not in ("direct-hy2","reverse-hy2") or obfs not in ("none","salamander"):
         raise ValueError("Invalid mode")
-    if type(port) is not int or not 1024<=port<=65535 or port in (4433,PORT,WG,FWD):
+    if type(port) is not int or not 1024<=port<=65535 or port in (1080,1987,4433,8008,18080,PORT,WG,FWD):
         raise ValueError("Invalid transport port")
-    if type(tt_port) is not int or not 1<=tt_port<=65535 or tt_port in (80,8008,1987,WG,FWD,port): raise ValueError("Invalid TrustTunnel port")
+    if type(tt_port) is not int or not 1<=tt_port<=65535 or tt_port in (22,80,443,8008,1987,WG,FWD,port): raise ValueError("Invalid TrustTunnel port")
     if len(seed)!=16 or len(pin)!=32: raise ValueError("Invalid key size")
     flags=4+(mode=="reverse-hy2")+2*(obfs=="salamander")
     raw=struct.pack("!B4sH16s32sH",flags,address(ip).packed,port,seed,pin,tt_port)

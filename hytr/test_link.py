@@ -18,7 +18,7 @@ class PairingTests(unittest.TestCase):
         for bad in (t[:-1],t+"x",t[:10]+("A" if t[10]!="A" else "B")+t[11:], "bad", "H1-"+t[3:]):
             with self.assertRaises(ValueError): link.decode(bad)
     def test_invalid_port(self):
-        for p in (0,80,8008,1987,51820,51821,4444,65536):
+        for p in (0,22,80,443,8008,1987,51820,51821,4444,65536):
             with self.assertRaises(ValueError): link.encode("reverse-hy2","none","8.8.8.8",4444,self.seed,self.pin,p)
     @patch("link.pub", side_effect=lambda k: base64.b64encode(hashlib.sha256(k.encode()).digest()).decode())
     def test_pair_matrix(self,_):

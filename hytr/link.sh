@@ -68,6 +68,18 @@ hytr_link_apply() {
   [[ $listener == True || $listener == False ]] || return 1
   [[ $r == "$(role)" && $tt_port == "$(cf LINK_TT_PORT)" ]] || return 1
   [[ $port =~ ^[0-9]{4,5}$ ]] || return 1
+  # Refuse to install a guard over an existing unrelated listener.
+  if [[ $r == server ]]; then
+    local protocol users
+    hytr_inner_port_fixed "$tt_port" "$port" || return 1
+    for protocol in tcp udp; do
+      users=$(ss -H -l"${protocol:0:1}"np "sport = :$tt_port") || return 1
+      if [[ -n $users ]] && grep -vE 'users:\(\("trusttunnel' <<<"$users" | grep -q .; then
+        err "TCP/UDP $tt_port is used by another service; no link firewall changes"
+        return 1
+      fi
+    done
+  fi
   action=client; [[ $listener != True ]] || action=server
   nftbin=$(command -v nft) || return 1
   chmod 751 "$HYTR_LINK" || return 1
@@ -85,7 +97,7 @@ Before=wg-quick@wg-hytr.service hytr-transport.service
 After=firewalld.service ufw.service
 [Service]
 Type=oneshot
-ExecStart=$nftbin -f $HYTR_LINK/guard.nft
+ExecStart=$nftbin -f $HYTR_LINK/guard-active.nft
 RemainAfterExit=yes
 [Install]
 WantedBy=multi-user.target
@@ -115,11 +127,20 @@ PrivateTmp=yes
 [Install]
 WantedBy=multi-user.target
 EOF
-  "$nftbin" -c -f "$HYTR_LINK/guard.nft" || return 1
+  local active_guard
+  active_guard=$(mktemp "$HYTR_LINK/guard.XXXXXX") || return 1
+  if [[ $r == server && $(cf LINK_PUBLIC_TT 0) == 1 ]]; then
+    grep -vF 'iifname != { "lo", "wg-hytr" }' "$HYTR_LINK/guard.nft" >"$active_guard" || { rm -f "$active_guard"; return 1; }
+  else cp "$HYTR_LINK/guard.nft" "$active_guard" || { rm -f "$active_guard"; return 1; }; fi
+  "$nftbin" -c -f "$active_guard" && mv -f "$active_guard" "$HYTR_LINK/guard-active.nft" || { rm -f "$active_guard"; return 1; }
   systemctl daemon-reload && systemctl enable --now hytr-link-guard.service && systemctl restart hytr-link-guard.service || return 1
   systemctl enable --now wg-quick@wg-hytr.service || return 1
   if [[ $listener == True ]]; then fw_open "$port/udp" || return 1; fi
-  if [[ $r == server ]]; then hytr_overlay_firewall "$tt_port" || return 1; fi
+  if [[ $r == server ]]; then
+    hytr_overlay_firewall "$tt_port" || return 1
+    if [[ $(cf LINK_PUBLIC_TT 0) == 1 ]]; then fw_open "$tt_port/tcp" "$tt_port/udp" || return 1
+    else fw_close "$tt_port/tcp" "$tt_port/udp" || return 1; fi
+  fi
   systemctl enable --now hytr-transport.service || return 1
   unit_up hytr-transport 10 && hytr_link_check
 }
@@ -134,12 +155,25 @@ hytr_link_status() {
   kv "Обфускация" "$(hytr_link_get obfs)"
   kv "Внешний UDP" "$(hytr_link_get ip):$(hytr_link_get port)"
   kv "TrustTunnel" "10.77.0.2:$(cf LINK_TT_PORT)"
+  if [[ $(role) == server ]]; then kv "Public native TT" "$(cf LINK_PUBLIC_TT 0)"; fi
   local u
   for u in hytr-link-guard wg-quick@wg-hytr hytr-transport; do kv "$u" "$(dot_state "$u")"; done
   if nft list table inet hytr_link >/dev/null 2>&1; then ok "Link guard"; else err "Link guard missing"; fi
   wg show wg-hytr latest-handshakes || true
   wg show wg-hytr transfer || true
   if [[ $(role) == gateway && -s $HY_CONFIG ]]; then kv "Выход через туннель" "$(gw_exit_ip || echo недоступен)"; fi
+}
+hytr_public_tt() {
+  need_role server
+  local current new=
+  current=$(cf LINK_PUBLIC_TT 0)
+  choose new "Публичный порт TrustTunnel" "$current" "0|Private overlay only|" "1|Private overlay + native public clients|"
+  [[ $new == 0 || $new == 1 ]] || return 1
+  if [[ $new == 1 ]]; then yesno "Разрешить публичные TCP и UDP подключения TrustTunnel?" n || return 0; fi
+  [[ $current != "$new" ]] || return 0
+  if conf_set LINK_PUBLIC_TT "$new" && hytr_link_apply; then ok "Public native TT: $new"; return 0; fi
+  conf_set LINK_PUBLIC_TT "$current" && hytr_link_apply || warn "Rollback incomplete; use transport repair"
+  return 1
 }
 hytr_transport_cmd() {
   local c=${1:-status}
@@ -152,6 +186,7 @@ hytr_transport_cmd() {
     stop) systemctl disable --now hytr-transport;;
     logs) journalctl -u hytr-transport -u wg-quick@wg-hytr -u hytr-link-guard -n 60 --no-pager;;
     components) /usr/local/bin/hytr-hysteria version; wg --version;;
+    public) hytr_public_tt;;
     *) err "transport status|doctor|code|restart|enable|stop|repair|logs|components"; return 1;;
   esac
 }
@@ -167,6 +202,7 @@ hytr_transport_menu() {
       mi 5 "Остановить транспорт"
       mi 6 "Журнал транспорта"
       mi 7 "Версии компонентов"
+      if [[ $(role) == server ]]; then mi 8 "Публичный доступ TrustTunnel" "$(cf LINK_PUBLIC_TT 0)"; fi
     fi
     mi 0 "Назад"; mpick c
     case $c in
@@ -178,13 +214,15 @@ hytr_transport_menu() {
       5) yesno "Остановить межсерверный транспорт?" n && "$BIN" transport stop;;
       6) "$BIN" transport logs;;
       7) "$BIN" transport components;;
+      8) "$BIN" transport public;;
       *) warn "Неизвестный пункт";;
     esac
     pause
   done
 }
-hytr_outer_port() { v_port "$1" && (( 10#$1 >= 1024 && 10#$1 != 4433 && 10#$1 != 51820 && 10#$1 != 51821 )); }
-hytr_inner_port() { srv_valid_port "$1" && (( 10#$1 != 51820 && 10#$1 != 51821 && 10#$1 != outer_port )); }
+hytr_outer_port() { v_port "$1" && (( 10#$1 >= 1024 && 10#$1 != 1080 && 10#$1 != 1987 && 10#$1 != 4433 && 10#$1 != 8008 && 10#$1 != 18080 && 10#$1 != 19080 && 10#$1 != 51820 && 10#$1 != 51821 )); }
+hytr_inner_port() { srv_valid_port "$1" && (( 10#$1 != 22 && 10#$1 != 443 && 10#$1 != 51820 && 10#$1 != 51821 && 10#$1 != outer_port )); }
+hytr_inner_port_fixed() { local outer_port=$2; hytr_inner_port "$1"; }
 hytr_link_prepare() {
   local action=$1 mode= obfs= ip= outer_port= tt_port= code= r
   [[ $EUID == 0 ]] || die "Нужны права root"
@@ -205,9 +243,9 @@ hytr_link_prepare() {
     mode=$action
     choose obfs "Межсерверная обфускация" none "none|Без обфускации|" "salamander|Salamander|"
     ask ip "Публичный IPv4 этого VPS" "$(public_ip)" '^[0-9.]+$' "IPv4"
-    ask outer_port "UDP-порт межсерверного транспорта" 4444 "" "1024-65535, кроме 4433/51820/51821" hytr_outer_port
+    ask outer_port "UDP-порт межсерверного транспорта" 4444 "" "1024-65535, исключая системные и внутренние порты HYTR" hytr_outer_port
     outer_port=$((10#$outer_port))
-    ask tt_port "Порт TrustTunnel на VPS-2 (TCP + UDP)" 8443 "" "Допустимый свободный порт, отличный от порта транспорта" hytr_inner_port
+    ask tt_port "Порт TrustTunnel на VPS-2 (TCP + UDP)" 8443 "" "Свободный порт, кроме 22/80/443/8008/1987/51820/51821 и порта транспорта" hytr_inner_port
     tt_port=$((10#$tt_port))
   fi
   hytr_link_pkgs || die "Компоненты HYTR не установлены"

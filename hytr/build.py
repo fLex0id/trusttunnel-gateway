@@ -60,6 +60,15 @@ def main():
     hytr_link_pkgs && hytr_link_apply || die "Link setup failed; retry install or use transport repair"
   fi
   if [[ $cmd == transport ]]; then hytr_transport_cmd "$r"; return; fi''')
+    rep('After=network-online.target nginx.service\nWants=network-online.target\n', '''After=network-online.target nginx.service
+Wants=network-online.target
+$(if hytr_is_link; then printf '%s\\n' 'Requires=hytr-link-guard.service' 'After=hytr-link-guard.service wg-quick@wg-hytr.service'; fi)
+''')
+    rep('After=network-online.target firewalld.service\nWants=network-online.target\n[Service]\nUser=ttclient', '''After=network-online.target firewalld.service
+Wants=network-online.target
+$(if hytr_is_link; then printf '%s\\n' 'Requires=hytr-link-guard.service' 'After=hytr-link-guard.service wg-quick@wg-hytr.service hytr-transport.service'; fi)
+[Service]
+User=ttclient''')
     # Preserve the original menus; append one submenu per role, including recovery.
     rep('mi 3 "Журнал"; mi 0 "Выход"; mpick c','mi 3 "Журнал"; mi 4 "Межсерверный транспорт"; mi 0 "Выход"; mpick c')
     rep('        3) "$BIN" logs ;;','        3) "$BIN" logs ;; 4) hytr_transport_menu ;;')
