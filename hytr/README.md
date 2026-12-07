@@ -18,3 +18,5 @@ sha256sum -c hytr.sh.sha256 && bash -n hytr.sh && bash hytr.sh
 ```
 
 Not production-approved. Keep VNC and snapshots. No automatic migration or complete uninstaller. Actual public network, Rocky SELinux, provider firewall and reboot must be validated on the deployment pair. Shared system paths are exclusive. Teleport is not modified. Do not publish pairing codes or credentials. The rollback changes cover newly created systemd units; not a full OS transaction.
+
+The historical transport.py prototype is not part of this build. The actual renderer is link.py; tests exercise the embedded pinning, original menus, rollback, and real network integration separately.

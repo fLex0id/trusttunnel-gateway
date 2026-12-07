@@ -16,6 +16,7 @@ jobs:
           bash -n dist/hytr.sh
           test "$(bash dist/hytr.sh version)" = "hytr $(cat hytr/VERSION)"
           python3 -m unittest discover -s hytr -p 'test_link.py' -v
+          bash hytr/check_regressions.sh
       - name: HYTR inherited direct-mode regressions and PTY
         run: |
           sed 's/hyt/hytr/g;s/HYT/HYTR/g' tests/test_hyt.sh | bash
