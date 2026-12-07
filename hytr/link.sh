@@ -4,7 +4,7 @@ hytr_is_hy2() { [[ $(cf LINK_MODE) == direct-hy2 || $(cf LINK_MODE) == reverse-h
 hytr_unit() { if hytr_is_hy2; then echo hytr-transport; else echo trusttunnel-client; fi; }
 hytr_guard_table() { if hytr_is_hy2; then echo hytr_link; else echo tt_guard; fi; }
 hytr_link_get() { python3 -c 'import json,sys; print(json.load(open("/etc/hytr-link/meta.json"))[sys.argv[1]])' "$1"; }
-hytr_link_check() { [[ -s $HYTR_LINK/meta.json ]] && systemctl is-active --quiet wg-quick@wg-hytr hytr-transport && nft list table inet hytr_link >/dev/null; }
+hytr_link_check() { [[ -s $HYTR_LINK/meta.json ]] && systemctl is-active --quiet wg-quick@wg-hytr && systemctl is-active --quiet hytr-transport && nft list table inet hytr_link >/dev/null; }
 hytr_link_binary() {
   local a url tmp h actual
   case $(uname -m) in x86_64) a=amd64;; aarch64) a=arm64;; *) return 1;; esac
@@ -33,8 +33,12 @@ hytr_link_pkgs() {
 hytr_link_preflight() {
   local p=$1
   [[ ! -e /etc/wireguard/wg-hytr.conf && ! -e /etc/systemd/system/hytr-transport.service ]] || return 1
-  [[ -z $(ss -H -lnt 'sport = :19080') && -z $(ss -H -lun 'sport = :51820 or sport = :51821') ]] || return 1
-  if [[ $p != 0 ]]; then [[ -z $(ss -H -lun "sport = :$p") ]] || return 1; fi
+  local busy q
+  busy=$(ss -H -lnt 'sport = :19080') && [[ -z $busy ]] || return 1
+  for q in 51820 51821 $p; do
+    [[ $q != 0 ]] || continue
+    busy=$(ss -H -lun "sport = :$q") && [[ -z $busy ]] || return 1
+  done
   ip -j -4 route show table main | python3 -c 'import ipaddress as i,json,sys; n=i.ip_network("10.77.0.0/30"); sys.exit(any(r.get("dst") not in (None,"default") and i.ip_network(r["dst"],strict=False).overlaps(n) for r in json.load(sys.stdin)))'
 }
 hytr_link_apply() {
@@ -102,7 +106,9 @@ After=wg-quick@wg-hytr.service hytr-link-guard.service
 [Service]
 User=hytr-exit
 Group=hytr-exit
-ExecStart=$SB_BIN run -c $HYTR_LINK/exit.json
+StateDirectory=hytr-exit
+WorkingDirectory=/var/lib/hytr-exit
+ExecStart=$SB_BIN -D /var/lib/hytr-exit run -c $HYTR_LINK/exit.json
 Restart=always
 RestartSec=3
 NoNewPrivileges=yes
@@ -131,6 +137,8 @@ EOF
     systemctl enable --now hytr-exit.service || return 1
   fi
   systemctl enable --now hytr-transport.service || return 1
+  unit_up hytr-transport 10 || return 1
+  if [[ $role == server ]]; then unit_up hytr-exit 10 || return 1; fi
   hytr_link_check
 }
 hytr_code() {
@@ -159,17 +167,19 @@ hytr_link_prepare() {
   install -d -m 700 "$ETC" && install -d -m 755 "$STATE" && touch "$LOG" && chmod 600 "$LOG" || die "Каталоги"
   pkg_install python3 ca-certificates curl util-linux || die "Базовые зависимости"
   if [[ $action == join ]]; then
-    IFS= read -r -s -p "Pairing code: " code; echo
+    IFS= read -r -s -p "Pairing code: " code || return 1; echo
     printf '%s' "$code" | python3 -c "$(hytr_link_python)" inspect >/dev/null || die "Неверный код"
-    hytr_link_preflight 0 || die "Конфликт портов, сети 10.77.0.0/30 или существующего WG"
+    port=0
   else
     mode=$action
     choose obfs "Межсерверная обфускация" none "none|Без обфускации|" "salamander|Salamander|"
     ask ip "Публичный IPv4 этого VPS" "$(public_ip)" '^[0-9.]+$' "IPv4"
     ask port "UDP-порт транспорта" 4444 "" "1024-65535, кроме 4433/19080/51820/51821" v_port
-    hytr_link_preflight "$port" || die "Конфликт портов, сети 10.77.0.0/30 или существующего WG"
+    port=$((10#$port))
+    (( port >= 1024 && port != 4433 && port != 19080 && port != 51820 && port != 51821 )) || die "Недопустимый порт"
   fi
   hytr_link_pkgs || die "Компоненты HYTR не установлены"
+  hytr_link_preflight "$port" || die "Конфликт портов, сети 10.77.0.0/30 или существующего WG"
   if [[ $action == join ]]; then
     printf '%s' "$code" | python3 -c "$(hytr_link_python)" join || die "Не удалось создать конфигурацию"
     unset code
