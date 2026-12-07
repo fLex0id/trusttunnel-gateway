@@ -223,6 +223,44 @@ hytr_transport_menu() {
 hytr_outer_port() { v_port "$1" && (( 10#$1 >= 1024 && 10#$1 != 1080 && 10#$1 != 1987 && 10#$1 != 4433 && 10#$1 != 8008 && 10#$1 != 18080 && 10#$1 != 19080 && 10#$1 != 51820 && 10#$1 != 51821 )); }
 hytr_inner_port() { srv_valid_port "$1" && (( 10#$1 != 22 && 10#$1 != 443 && 10#$1 != 51820 && 10#$1 != 51821 && 10#$1 != outer_port )); }
 hytr_inner_port_fixed() { local outer_port=$2; hytr_inner_port "$1"; }
+
+# Separate immutable executable; never overwrite the GPG-verified upstream client.
+hytr_client_path() {
+  if hytr_is_link; then printf '%s\n' "$TTC_DIR/trusttunnel_client-hytr-1.3.0-r1"
+  else printf '%s\n' "$TTC_DIR/trusttunnel_client"; fi
+}
+hytr_client_prepare() {
+  local a expected target actual tmp name
+  hytr_is_link || return 0
+  a=$(arch) || return 1
+  case $a in
+    x86_64) expected=$HYTR_TTC_HASH_X86_64;;
+    aarch64) expected=$HYTR_TTC_HASH_AARCH64;;
+    *) return 1;;
+  esac
+  [[ $expected =~ ^[a-f0-9]{64}$ ]] || { err "Нет проверенной сборки HYTR для $a; официальный SOCKS-клиент не поддерживает bound_if"; return 1; }
+  target=$(hytr_client_path) || return 1
+  if [[ -f $target && ! -L $target && -x $target ]]; then
+    actual=$(sha256sum "$target") || return 1
+    [[ ${actual%% *} != "$expected" ]] || return 0
+  fi
+  name=trusttunnel_client-hytr-1.3.0-r1-$a
+  tmp=$(mktemp -d) || return 1
+  if ! fetch "https://github.com/$TT_REPO/releases/download/hytr-client-v1.3.0-r1/$name" "$tmp/bin"; then
+    rm -rf "$tmp"; err "Проверенный компонент HYTR недоступен"; return 1
+  fi
+  actual=$(sha256sum "$tmp/bin") || { rm -rf "$tmp"; return 1; }
+  if [[ ${actual%% *} != "$expected" ]]; then rm -rf "$tmp"; err "SHA256 клиента HYTR не совпадает"; return 1; fi
+  install -d -m 755 "$TTC_DIR" || { rm -rf "$tmp"; return 1; }
+  if ! install -m 0755 "$tmp/bin" "$target.new" || ! mv -fT "$target.new" "$target"; then
+    rm -f "$target.new"; rm -rf "$tmp"; return 1
+  fi
+  rm -rf "$tmp"
+  if command -v restorecon >/dev/null 2>&1; then restorecon "$target" >>"$LOG" 2>&1 || true; fi
+  if command -v chcon >/dev/null 2>&1 && [[ $(getenforce 2>/dev/null) == Enforcing ]]; then chcon -t bin_t "$target" >>"$LOG" 2>&1 || true; fi
+  "$target" --version >>"$LOG" 2>&1 || { err "Не удалось запустить сборку HYTR на этой ОС"; return 1; }
+}
+
 hytr_link_prepare() {
   local action=$1 mode= obfs= ip= outer_port= tt_port= code= r
   [[ $EUID == 0 ]] || die "Нужны права root"

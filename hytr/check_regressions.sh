@@ -13,12 +13,16 @@ printf '%s\n' 'LINK_MODE="reverse-hy2"' 'LINK_TT_PORT="8443"' >"$CONF"
 printf '%s\n' '{"hostname":"vpn.test","addresses":["192.0.2.7:8443"],"username":"ci","password":"ci","upstream_protocol":"http2"}' >"$ETC/endpoint.json"
 python3 -I "$d/embedded.py" ep pin
 grep -Fx '10.77.0.2:8443' "$ETC/endpoint.ip"
+python3 -I "$d/embedded.py" render client "$d/stage"
+grep -Fx 'bound_if = "wg-hytr"' "$d/stage/trusttunnel_client.toml"
 sed -i 's/:8443/:8444/' "$ETC/endpoint.json"
 if python3 -I "$d/embedded.py" ep pin; then exit 1; fi
 grep -Fx '10.77.0.2:8443' "$ETC/endpoint.ip"
 printf '%s\n' 'LINK_MODE="direct-tt"' >"$CONF"
 python3 -I "$d/embedded.py" ep pin
 grep -Fx '192.0.2.7:8444' "$ETC/endpoint.ip"
+python3 -I "$d/embedded.py" render client "$d/stage"
+! grep -q '^bound_if =' "$d/stage/trusttunnel_client.toml"
 echo 'PASS private pin, mismatch rejection, direct pin'
 # Fresh installation rollback must stop new services before removing unit files,
 # and never restart a unit which was absent before the transaction.

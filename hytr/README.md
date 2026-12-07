@@ -10,7 +10,13 @@ All HYT menus, TrustTunnel server users, keys, native links, certificate managem
 
 Link mode uses a private WG overlay (10.77.0.1/30, 10.77.0.2/30, no default route) carried by HY2 UDP forwarding. Original TrustTunnel HTTP/2 or HTTP/3 runs within the overlay. No VLESS replacement or synthetic egress service. The foreign TT port is restricted to loopback/private overlay by nft; ACME still uses public TCP/80. TCP/443 is reserved in link mode to protect Teleport. Public UDP listener belongs only to the designated link listener. TLS verification remains mandatory for TT; HY2 uses pinned leaf. Pairing code includes shared seed and is reusable, secret, incompatible with H1 codes.
 
-Installation after verified CI publication:
+## 0.2.1 candidate: TrustTunnel SOCKS interface selection
+
+On the live Rocky Linux pair, the official 1.3.0 client bound its sockets to the physical default interface even though Linux routed the private endpoint via wg-hytr. HYTR's fail-closed guard rejected those packets. The patch `ttclient_patch.py` targets upstream commit `232f151ea9864849a422666f1ce73ddc1bb4de3a`, adds optional SOCKS `bound_if` and reuses the upstream network monitor. Link mode renders `bound_if = "wg-hytr"`; plain Direct TrustTunnel is unchanged and continues to use the official GPG-verified client. A separate versioned executable is required in link mode; checksums must be embedded at build time. No fallback to the unpatched executable, no disabled TLS checks, no default-route changes. Existing pairing schema and credentials are unchanged.
+
+The candidate CI builds the two native architectures, exercises configuration and actual paired network tests, and produces artifacts only after all jobs pass. The native binaries are not yet a portable production release: portable builds, deployment OS compatibility, rollback/upgrade and real VPS verification are required. The published 0.2.0 artifact is intentionally unchanged. Do not run `hytr update` until a validated release is published.
+
+Installation after verified release publication:
 ```bash
 curl -4fLO https://raw.githubusercontent.com/fLex0id/trusttunnel-gateway/hytr-dev/hytr/hytr.sh &&
 curl -4fLO https://raw.githubusercontent.com/fLex0id/trusttunnel-gateway/hytr-dev/hytr/hytr.sh.sha256 &&

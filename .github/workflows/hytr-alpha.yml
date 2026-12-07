@@ -28,7 +28,65 @@ jobs:
           python3 hyt/build.py
           bash tests/test_hyt.sh
           python3 tests/check_hyt_ui.py
+  patched-client:
+    name: Patched upstream client (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: TrustTunnel/TrustTunnelClient
+          ref: 232f151ea9864849a422666f1ce73ddc1bb4de3a
+          path: upstream
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Apply exact source patch
+        run: python3 hytr/ttclient_patch.py upstream
+      - name: Public upstream build dependencies
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ninja-build
+          python -m pip install -r upstream/requirements.txt 'conan~=2.12'
+          curl -fsSLo "$RUNNER_TEMP/llvm.sh" https://apt.llvm.org/llvm.sh
+          chmod 755 "$RUNNER_TEMP/llvm.sh"
+          sudo "$RUNNER_TEMP/llvm.sh" 21
+          sudo apt-get install -y libc++-21-dev libclang-rt-21-dev
+          echo /usr/lib/llvm-21/bin >> "$GITHUB_PATH"
+      - name: Build patched CLI and run configuration tests
+        working-directory: upstream
+        run: |
+          set -euxo pipefail
+          ./scripts/bootstrap_conan_deps.py
+          make PRESET=clang-relwithdebinfo SKIP_BOOTSTRAP=1 NPROC=2 build_trusttunnel_client
+          cmake --build cmake-build-clang-relwithdebinfo --target tests -j2
+          ctest --test-dir cmake-build-clang-relwithdebinfo -R trusttunnel_config --output-on-failure --no-tests=error
+          mkdir -p "$RUNNER_TEMP/hytr-client"
+          name=trusttunnel_client-hytr-1.3.0-r1-${{ matrix.arch }}
+          install -m 755 cmake-build-clang-relwithdebinfo/trusttunnel/trusttunnel_client "$RUNNER_TEMP/hytr-client/$name"
+          "$RUNNER_TEMP/hytr-client/$name" --version
+          (cd "$RUNNER_TEMP/hytr-client"; sha256sum "$name" > "$name.sha256"; cp "$GITHUB_WORKSPACE/upstream/LICENSE" LICENSE)
+          ldd "$RUNNER_TEMP/hytr-client/$name" || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hytr-patched-client-${{ matrix.arch }}
+          path: ${{ runner.temp }}/hytr-client/
+          if-no-files-found: error
   integration:
+    needs: [patched-client]
     strategy:
       fail-fast: false
       matrix:
@@ -82,6 +140,17 @@ jobs:
           sudo unshare -n -m --propagation private bash -c 'ip link set lo up; python3 tests/check_hytr.py "$1" salamander' check "$RUNNER_TEMP/tt-bins"
           sudo env GITHUB_ACTIONS=true bash tests/check_hytr_install.sh "$RUNNER_TEMP/tt-bins"
           sudo env GITHUB_ACTIONS=true HYTR_TEST_SERVER_PORT=8443 bash tests/check_hytr_server.sh
+      - uses: actions/download-artifact@v4
+        if: matrix.mode == 'link'
+        with:
+          name: hytr-patched-client-x86_64
+          path: ${{ runner.temp }}/patched
+      - name: Select patched binary for link tests only
+        if: matrix.mode == 'link'
+        run: |
+          cd "$RUNNER_TEMP/patched"
+          sha256sum -c trusttunnel_client-hytr-1.3.0-r1-x86_64.sha256
+          install -m 755 trusttunnel_client-hytr-1.3.0-r1-x86_64 "$RUNNER_TEMP/tt-bins/trusttunnel_client-hytr"
       - name: Pinned Hysteria2 and real paired link integration
         if: matrix.mode == 'link'
         run: |
@@ -95,21 +164,35 @@ jobs:
           install -m 755 hysteria-linux-amd64 hysteria
           cd "$GITHUB_WORKSPACE"
           sudo unshare -n -m --propagation private bash -c 'ip link set lo up; python3 hytr/check_link.py "$1"' check "$RUNNER_TEMP/tt-bins"
-  publish:
-    needs: [preflight, integration]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/hytr-dev'
+  candidate:
+    needs: [preflight, patched-client, integration]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
-      - run: |
+      - uses: actions/download-artifact@v4
+        with:
+          name: hytr-patched-client-x86_64
+          path: candidate/x86_64
+      - uses: actions/download-artifact@v4
+        with:
+          name: hytr-patched-client-aarch64
+          path: candidate/aarch64
+      - name: Bind exact tested component checksums to candidate
+        run: |
+          set -euo pipefail
+          for arch in x86_64 aarch64; do
+            (cd "candidate/$arch"; sha256sum -c "trusttunnel_client-hytr-1.3.0-r1-$arch.sha256")
+          done
+          cat candidate/*/*.sha256 > hytr/client-checksums.txt
           python3 hytr/build.py
-          bash -n dist/hytr.sh
-          install -m 755 dist/hytr.sh hytr/hytr.sh
-          (cd hytr && sha256sum hytr.sh > hytr.sh.sha256 && sha256sum -c hytr.sh.sha256)
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add hytr/hytr.sh hytr/hytr.sh.sha256
-          if ! git diff --cached --quiet; then
-            git commit -m "Publish checked HYTR 0.2.1 [skip ci]"
-            git push origin HEAD:refs/heads/hytr-dev
-          fi
+          install -m 755 dist/hytr.sh candidate/hytr.sh
+          (cd candidate; sha256sum hytr.sh > hytr.sh.sha256)
+          cp hytr/client-checksums.txt candidate/
+          cp hytr/ttclient_patch.py candidate/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hytr-0.2.1-candidate-not-for-production
+          path: candidate/
+          if-no-files-found: error

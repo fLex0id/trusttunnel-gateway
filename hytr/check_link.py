@@ -56,7 +56,7 @@ def one(bins,mode,obfs,proto):
         der=subprocess.check_output(["openssl","x509","-in",str(link.D/"cert.pem"),"-outform","DER"])
         token=link.encode(mode,obfs,"8.8.8.8",4444,os.urandom(16),hashlib.sha256(der).digest(),TT_PORT)
         hy=d/"hysteria";shutil.copy2(bins/"hysteria",hy);hy.chmod(0o755)
-        ttclient=d/"trusttunnel_client";shutil.copy2(bins/"trusttunnel_client",ttclient);ttclient.chmod(0o755)
+        ttclient=d/"trusttunnel_client";shutil.copy2(bins/"trusttunnel_client-hytr",ttclient);ttclient.chmod(0o755)
         sb=d/"sing-box";shutil.copy2(bins/"sing-box",sb);sb.chmod(0o755)
         run("setcap","cap_net_admin,cap_net_bind_service+ep",str(sb))
         configs={}
@@ -109,6 +109,7 @@ def one(bins,mode,obfs,proto):
         tt.ep_save(ep);tt.ep_cmd(["pin"])
         assert pathlib.Path(tt.PIN_FILE).read_text()=="10.77.0.2:%d\n"%TT_PORT
         tt.render_client(str(gw))
+        assert 'bound_if = "wg-hytr"' in (gw/"trusttunnel_client.toml").read_text()
         readable(gw/"trusttunnel_client.toml","ttclient")
         tt.hy_cmd(["init","ci"])
         cfg=tt.build_singbox(config)
@@ -127,6 +128,11 @@ gw_guard && hy_guard
         url="https://vpn.test:%d/marker"%TT_PORT
         private=ns(G,*base,"--resolve","vpn.test:%d:10.77.0.2"%TT_PORT,url)
         retry(private,MARK)
+        retry(ns(G,"runuser","-u","ttclient","--",*base,"--resolve","vpn.test:%d:10.77.0.2"%TT_PORT,url),MARK)
+        # Force the old application's wrong-interface route to fail. The
+        # corrected client below must succeed with the identical firewall.
+        wrong=ns(G,"runuser","-u","ttclient","--",*base,"--interface","hytrg","--resolve","vpn.test:%d:10.77.0.2"%TT_PORT,url)
+        assert subprocess.run(wrong,capture_output=True,timeout=7).returncode!=0
         public=ns(G,*base,"--resolve","vpn.test:%d:%s"%(TT_PORT,exit_ip),url)
         assert subprocess.run(public,capture_output=True,timeout=7).returncode!=0
         cli=stack.enter_context(process(ns(G,"runuser","-u","ttclient","--",ttclient,"--config",gw/"trusttunnel_client.toml"),d/"tt-client.log"))

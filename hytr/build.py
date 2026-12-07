@@ -114,6 +114,38 @@ User=ttclient''')
         else systemctl stop "$u" >>"$LOG" 2>&1 || rollback_rc=1; fi
       done''')
     rep('  err "Нет выхода через TrustTunnel"; return 1','  journalctl -u trusttunnel-client -u sing-box -n 40 --no-pager >>"$LOG" 2>&1 || true\n  err "Нет выхода через TrustTunnel"; return 1')
+
+    # A pinned upstream client is used only in link mode. A source build with
+    # no CI-produced checksums must fail closed instead of silently using the
+    # official client, which ignores SOCKS bound_if in v1.3.0.
+    hashes={}
+    manifest=ROOT/"hytr/client-checksums.txt"
+    if manifest.exists():
+        for line in manifest.read_text().splitlines():
+            match=re.fullmatch(r"([0-9a-f]{64})  trusttunnel_client-hytr-1.3.0-r1-(x86_64|aarch64)",line)
+            if not match or match[2] in hashes: raise RuntimeError("Invalid patched client manifest")
+            hashes[match[2]]=match[1]
+        if set(hashes)!={"x86_64","aarch64"}: raise RuntimeError("Incomplete patched client manifest")
+    rep("SELF_VERSION="+ver, "SELF_VERSION="+ver+"\nHYTR_TTC_HASH_X86_64="+hashes.get("x86_64","")+"\nHYTR_TTC_HASH_AARCH64="+hashes.get("aarch64",""))
+    rep('    write_file(os.path.join(out, "trusttunnel_client.toml"), "\\n".join(lines), 0o640)', '''    if c.get("LINK_MODE") in ("direct-hy2","reverse-hy2"):
+        lines.insert(-1, 'bound_if = "wg-hytr"')
+    write_file(os.path.join(out, "trusttunnel_client.toml"), "\\\\n".join(lines), 0o640)''')
+    rep('gw_stage() {\n  local s=$1', '''gw_stage() {
+  local s=$1
+  if hytr_is_link; then hytr_client_prepare || return 1; fi''')
+    rep('gw_units() {\n  local d=$1', '''gw_units() {
+  local d=$1 client_bin
+  client_bin=$(hytr_client_path) || return 1''')
+    rep('ExecStart=$TTC_DIR/trusttunnel_client --config $TTC_DIR/trusttunnel_client.toml', 'ExecStart=$client_bin --config $TTC_DIR/trusttunnel_client.toml')
+    rep('gw_update_client() {\n  local cur want bk', '''gw_update_client() {
+  if hytr_is_link; then
+    section "Клиент TrustTunnel" "HYTR: проверенная сборка с привязкой SOCKS к wg-hytr"
+    if [[ -n ${1:-} && $1 != 1.3.0-r1 ]]; then err "Обновление link-клиента выполняется через проверенный релиз HYTR"; return 1; fi
+    hytr_client_prepare && gw_apply || return 1
+    ok "Клиент HYTR 1.3.0-r1 проверен"
+    return 0
+  fi
+  local cur want bk''')
     code=(ROOT/"hytr/link.py").read_text().rstrip()
     link=(ROOT/"hytr/link.sh").read_text()
     rep('\nmain "$@"\n','\n'+link+'\nhytr_link_python() {\n  cat <<\'HYTR_LINK_PY_EOF\'\n'+code+'\nHYTR_LINK_PY_EOF\n}\nmain "$@"\n')
