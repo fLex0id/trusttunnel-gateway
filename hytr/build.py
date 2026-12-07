@@ -2,6 +2,7 @@
 """HYTR: preserve HYT application services; add an independently managed link."""
 from pathlib import Path
 import hashlib, re, subprocess, sys
+from install_overlay import apply as apply_install_overlay
 ROOT=Path(__file__).resolve().parents[1]
 def main():
     subprocess.run([sys.executable,str(ROOT/"hyt/build.py")],check=True)
@@ -150,8 +151,9 @@ User=ttclient''')
     return 0
   fi
   local cur want bk''')
+    s=apply_install_overlay(s)
     code=(ROOT/"hytr/link.py").read_text().rstrip()
-    link=(ROOT/"hytr/link.sh").read_text()
+    link="\n".join((ROOT/"hytr"/name).read_text() for name in ("install_ui.sh","server_certificates.sh","link.sh"))
     rep('\nmain "$@"\n','\n'+link+'\nhytr_link_python() {\n  cat <<\'HYTR_LINK_PY_EOF\'\n'+code+'\nHYTR_LINK_PY_EOF\n}\nmain "$@"\n')
     py=s.split("  cat <<'HYTR_PY_EOF'\n",1)[1].split("\nHYTR_PY_EOF\n",1)[0]+"\n"
     compile(py,"tt.py","exec")
