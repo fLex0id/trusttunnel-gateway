@@ -36,10 +36,12 @@ hytr_install_intro() {
 }
 hytr_welcome() {
   local r
-  r=$(role)
+  r=$(role); r=${r:-${1:-}}
   # Link preparation already printed its own scenario; do not repeat it.
   if [[ ${HYTR_INTRO_SHOWN:-0} == 1 ]]; then
     section "Настройка приложения" "Роль: $(if [[ $r == server ]]; then echo 'VPS-2 — TrustTunnel'; else echo 'VPS-1 — Hysteria2'; fi)"
+  elif [[ -n $(role) ]] && hy_installed; then
+    section "Повторная настройка HYTR $SELF_VERSION" "Сохранённая роль: $(if [[ $r == server ]]; then echo "VPS-2 — TrustTunnel"; else echo "VPS-1 — Hysteria2"; fi)" "Существующие параметры используются как значения по умолчанию."
   elif [[ $r == server ]]; then
     hytr_install_intro "$(cf LINK_MODE direct-tt)" "VPS-2 — настройка TrustTunnel"
   elif [[ $r == gateway ]]; then
@@ -83,10 +85,11 @@ hytr_install_memo() {
     server)
       note "Сохраните ключ TrustTunnel для VPS-1: hytr key ИМЯ"
       if [[ $(cf LINK_MODE) == direct-hy2 ]]; then
-        note "На VPS-1: пункт 4, затем код сопряжения и ключ TrustTunnel."
+        note "Для новой пары на VPS-1: пункт 4, затем код сопряжения и ключ TrustTunnel."
+        note "Если серверы уже сопряжены, повторять сопряжение не нужно."
         note "Показать код снова: hytr transport code"
       else
-        note "На VPS-1: hytr install, затем ключ TrustTunnel."
+        note "Если настройка VPS-1 ещё не завершена: hytr install, затем ключ TrustTunnel."
       fi
       note "hytr users — пользователи; hytr key ИМЯ — ключ шлюза" ;;
   esac
