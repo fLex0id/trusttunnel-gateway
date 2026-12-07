@@ -1,101 +1,114 @@
 #!/usr/bin/env python3
-"""Build a self-contained experimental HYTR from the original HYT sources."""
+"""HYTR: preserve HYT application services; add an independently managed link."""
 from pathlib import Path
 import hashlib, re, subprocess, sys
 ROOT=Path(__file__).resolve().parents[1]
 def main():
     subprocess.run([sys.executable,str(ROOT/"hyt/build.py")],check=True)
-    s=(ROOT/"dist/hyt.sh").read_text()
-    s=s.replace("hyt","hytr").replace("HYT","HYTR")
+    s=(ROOT/"dist/hyt.sh").read_text().replace("hyt","hytr").replace("HYT","HYTR")
+    ver=(ROOT/"hytr/VERSION").read_text().strip()
     def rep(old,new):
         nonlocal s
-        count=s.count(old)
-        if count!=1: raise RuntimeError(f"Base source mismatch ({count}): {old[:120]}")
+        if s.count(old)!=1: raise RuntimeError("Base mismatch: "+old[:100])
         s=s.replace(old,new,1)
-    rep("SELF_VERSION=1.2.2","SELF_VERSION=0.1.0-alpha.1")
+    rep("SELF_VERSION=1.2.3","SELF_VERSION="+ver)
     rep('main() {\n  local cmd=', 'hytr_original_main() {\n  local cmd=')
-    rep('self_update() {','hytr_original_update() {')
-    rep('gw_guard() {','hytr_tt_guard() {')
-    rep('ep_info() {','hytr_tt_ep_info() {')
-    rep('gw_update_client() {','hytr_tt_update_client() {')
-    rep('    proxy["routing_mark"] = HY_MARK', '''    # The outer HY2/WG link carries the private authenticated VLESS hop.
-    if c.get("LINK_MODE") in ("direct-hy2","reverse-hy2"):
-        import uuid
-        ident=str(uuid.UUID(c["LINK_UUID"]))
-        proxy.clear()
-        proxy.update({"type":"vless","tag":"proxy","server":"10.77.0.2","server_port":19080,
-                      "uuid":ident,"packet_encoding":"xudp"})
-        if c.get("UDP_MODE")=="block": proxy["network"]="tcp"
-    proxy["routing_mark"] = HY_MARK''')
-    rep('  local dns uid hop port table=\'\'','  local dns uid hop port mark_rules table=\'\'')
-    rep('  # Всё применяется одной транзакцией;', '''  if hytr_is_hy2; then
-    mark_rules="meta mark $HY_MARK oifname \\"wg-hytr\\" ip daddr 10.77.0.2 tcp dport 19080 accept"
-  else
-    mark_rules="meta mark $HY_MARK ip daddr 127.0.0.1 tcp dport $SOCKS_PORT accept"$'\\n'"meta mark $HY_MARK ip daddr 127.0.0.1 meta l4proto udp accept"
-  fi
-  # Всё применяется одной транзакцией;''')
-    rep('''    ct state established,related accept
-    meta mark $HY_MARK ip daddr 127.0.0.1 tcp dport $SOCKS_PORT accept
-    meta mark $HY_MARK ip daddr 127.0.0.1 meta l4proto udp accept
-    meta mark $HY_MARK counter reject''','''    $mark_rules
-    meta mark $HY_MARK counter reject
-    ct state established,related accept''')
-    rep('  py render client "$s" && TT_SB_VERSION="$(sb_version)" py render singbox "$s" || return 1',
-        '  if ! hytr_is_hy2; then py render client "$s" || return 1; fi\n  TT_SB_VERSION="$(sb_version)" py render singbox "$s" || return 1')
-    rep('  gw_units "$s" || return 1\n  cat <<EOF','''  gw_units "$s" || return 1
-  if hytr_is_hy2; then
-    sed -i 's/trusttunnel-client.service/hytr-transport.service/g' "$s/sing-box.service" || return 1
-  fi
-  cat <<EOF''')
-    rep('trusttunnel-client.service|/etc/systemd/system/trusttunnel-client.service|644|root:root|daemon',
-        '$(if ! hytr_is_hy2; then echo "trusttunnel-client.service|/etc/systemd/system/trusttunnel-client.service|644|root:root|daemon"; fi)')
-    rep('trusttunnel_client.toml|$TTC_DIR/trusttunnel_client.toml|640|root:ttclient|restart:trusttunnel-client',
-        '$(if ! hytr_is_hy2; then echo "trusttunnel_client.toml|$TTC_DIR/trusttunnel_client.toml|640|root:ttclient|restart:trusttunnel-client"; fi)')
-    rep('unit_up trusttunnel-client 10 && unit_up sing-box 8','unit_up "$(hytr_unit)" 10 && unit_up sing-box 8')
-    rep('nft list table inet tt_guard >/dev/null && nft list table inet hytr_guard','nft list table inet "$(hytr_guard_table)" >/dev/null && nft list table inet hytr_guard')
+    # Keep the application layer, including the complete TrustTunnel server.
+    rep('    elif cmd == "pin":\n        ips = []', '''    elif cmd == "pin":
+        config = load_conf()
+        if config.get("LINK_MODE") in ("direct-hy2","reverse-hy2"):
+            port = int(config["LINK_TT_PORT"])
+            if any(split_hostport(a)[1] != port for a in ep["addresses"]):
+                die("TrustTunnel port does not match pairing configuration")
+            write_file(PIN_FILE, "10.77.0.2:%d\\n" % port, 0o600)
+            print("10.77.0.2:%d (private link)" % port)
+            return 0
+        ips = []''')
+    rep('  a+="meta skuid ttclient ip daddr . tcp dport { $endpoints } accept"', '  a+="meta skuid ttclient ${link_oif}ip daddr . tcp dport { $endpoints } accept"')
+    rep('  a+="meta skuid ttclient ip daddr . udp dport { $endpoints } accept"', '  a+="meta skuid ttclient ${link_oif}ip daddr . udp dport { $endpoints } accept"')
+    rep('  local data kind addr port endpoints=\'\' dns=\'\' a=\'\'', '''  local data kind addr port endpoints='' dns='' a='' link_oif=''
+  conf_load
+  if hytr_is_link; then link_oif='oifname "wg-hytr" '; fi''')
+    rep('  if [[ -n $dns ]]; then\n    a+="meta skuid ttclient', '  if [[ -n $dns ]] && ! hytr_is_link; then\n    a+="meta skuid ttclient')
+    rep('  local key=${TT_KEY:-} address=${TT_HOST:-} user=${TT_USER:-} pass=${TT_PASS:-} proto=${TT_PROTO:-} p=${TT_PORT:-443}', '  local key=${TT_KEY:-} address=${TT_HOST:-} user=${TT_USER:-} pass=${TT_PASS:-} proto=${TT_PROTO:-$(cf LINK_TT_PORT 443)}')
+    # Correctly preserve both variables: proto and port.
+    rep('proto=${TT_PROTO:-$(cf LINK_TT_PORT 443)}','proto=${TT_PROTO:-} p=${TT_PORT:-$(cf LINK_TT_PORT 443)}')
+    rep('address=; p=443; continue;', 'address=; p=$(cf LINK_TT_PORT 443); continue;')
+    rep('address=; user=; pass=; proto=; p=443', 'address=; user=; pass=; proto=; p=$(cf LINK_TT_PORT 443)')
+    rep('  srv_select_port\n  srv_preflight_ports','''  if hytr_is_link; then
+    PORT=$(cf LINK_TT_PORT)
+    srv_valid_port "$PORT" || die "Некорректный порт пары"
+    note "TrustTunnel port: $PORT (TCP + UDP, from pairing)"
+  else srv_select_port; fi
+  srv_preflight_ports''')
+    # Only open public ACME in link mode. The private overlay rule is installed by link setup.
+    rep('    *) fw_open 80/tcp "$PORT/tcp" "$PORT/udp" || die "Не удалось открыть порты"; ok "Файрвол: открыты 80/tcp и $PORT tcp+udp" ;;',
+        '    *) if hytr_is_link; then fw_open 80/tcp || die "ACME firewall"; ok "80/tcp ACME; TrustTunnel — private overlay"; else fw_open 80/tcp "$PORT/tcp" "$PORT/udp" || die "Не удалось открыть порты"; ok "Файрвол: открыты 80/tcp и $PORT tcp+udp"; fi ;;')
+    rep('none) note "Файрвол не включён — проверьте, что у хостера открыты 80/tcp и $PORT tcp+udp" ;;',
+        'none) if hytr_is_link; then note "80/tcp ACME; TrustTunnel — private overlay (nft guard)"; else note "Файрвол не включён — проверьте, что у хостера открыты 80/tcp и $PORT tcp+udp"; fi ;;')
+    # Keep all server key/link operations. Exported gateway keys retain original hostname and port.
+    # Pinning redirects the client to the private overlay without changing the TLS identity.
+    rep('  gw_guard && hy_guard && gw_health','  { ! hytr_is_link || hytr_link_check; } && gw_guard && hy_guard && gw_health')
     rep('  section "3. Сервер TrustTunnel" "Используйте готовый зарубежный сервер, tt или hytr."',
-        '  if hytr_is_hy2; then\n    section "3. Межсерверный транспорт" "$(cf LINK_MODE)"\n    hytr_link_check || die "Сначала запустите транспорт на обоих VPS"\n  else\n  section "3. Сервер TrustTunnel" "Используйте готовый зарубежный сервер, tt или hytr."')
-    rep('  py ep pin || die "Не удалось определить IPv4 сервера"\n  section "4.','  py ep pin || die "Не удалось определить IPv4 сервера"\n  fi\n  section "4.')
-    rep('  if [[ ! -x $TTC_DIR/trusttunnel_client ]]; then bin_install client "$TTC_PINNED" || die "TrustTunnel client не установлен"; fi',
-        '  if ! hytr_is_hy2 && [[ ! -x $TTC_DIR/trusttunnel_client ]]; then bin_install client "$TTC_PINNED" || die "TrustTunnel client не установлен"; fi')
-    rep('systemctl start trusttunnel-client sing-box','systemctl start "$(hytr_unit)" sing-box')
-    rep('systemctl is-active sing-box trusttunnel-client tt-watchdog.timer','systemctl is-active sing-box "$(hytr_unit)" tt-watchdog.timer')
-    rep('  kv "TrustTunnel" "$(ep_info)"','  kv "Транспорт" "$(ep_info)"')
-    rep('sing-box trusttunnel-client && { nft delete table ip hytr_hop','sing-box "$(hytr_unit)" && { nft delete table ip hytr_hop')
-    rep('systemctl enable --now trusttunnel-client sing-box && gw_apply','systemctl enable --now "$(hytr_unit)" sing-box && gw_apply')
-    rep('(( fails == 2 || fails % 10 == 0 )) && systemctl restart trusttunnel-client','(( fails == 2 || fails % 10 == 0 )) && systemctl restart "$(hytr_unit)"')
-    rep('  local u c\n  for u in https://1.1.1.1/cdn-cgi/trace','  local u c p=$SOCKS_PORT\n  if hytr_is_hy2; then p=$TEST_PORT; fi\n  for u in https://1.1.1.1/cdn-cgi/trace')
-    rep('socks5h://127.0.0.1:$SOCKS_PORT" "$u"','socks5h://127.0.0.1:$p" "$u"')
-    rep('udp_works() { py udp-test "$SOCKS_PORT"; }','udp_works() { if hytr_is_hy2; then py udp-test "$TEST_PORT"; else py udp-test "$SOCKS_PORT"; fi; }')
-    rep('  if [[ $m == auto ]]; then if udp_works; then m=tunnel; else m=block; fi; fi',
-        '  if [[ $m == auto ]]; then\n    if hytr_is_hy2 && [[ $(cf UDP_MODE tunnel) == block ]]; then gw_set UDP_MODE tunnel || return 1; fi\n    if udp_works; then m=tunnel; else m=block; fi\n  fi')
-    rep('    gateway) [[ -s $HY_CONFIG && -s $ETC/hy-users.json && -s $ETC/endpoint.json && -s $ETC/endpoint.ip &&',
-        '    gateway) if hytr_is_hy2; then [[ -s $HY_CONFIG && -s $ETC/hy-users.json && -x $SB_BIN && -s /etc/systemd/system/sing-box.service && -s /etc/hytr-link/meta.json ]]; return; fi\n      [[ -s $HY_CONFIG && -s $ETC/hy-users.json && -s $ETC/endpoint.json && -s $ETC/endpoint.ip &&')
-    rep('      kv "TrustTunnel" "$(dot_state trusttunnel-client)"','      kv "Межсерверный транспорт" "$(dot_state "$(hytr_unit)") · $(cf LINK_MODE direct-tt)"')
-    rep('mi 6 "Сменить сервер TrustTunnel"; mi 7 "Обновить закреплённый IP"',
-        'if hytr_is_hy2; then mi 6 "Код подключения (на слушателе)"; mi 7 "Перезапустить транспорт"; else mi 6 "Сменить сервер TrustTunnel"; mi 7 "Обновить закреплённый IP"; fi')
-    rep('for u in sing-box trusttunnel-client hytr-cert.timer','for u in sing-box "$(hytr_unit)" hytr-cert.timer')
-    rep('for u in hytr_guard tt_guard;','for u in hytr_guard "$(hytr_guard_table)";')
-    rep('if yesno "Российские ресурсы напрямую, остальное через TrustTunnel?" y','if yesno "Российские ресурсы напрямую, остальное через межсерверный туннель?" y')
-    rep('  note "Клиенты → Hysteria2 → шлюз → TrustTunnel → зарубежный сервер → Интернет"',
-        '  note "Клиенты → Hysteria2 → шлюз → межсерверный туннель → зарубежный сервер → Интернет"')
-    # Replace inherited install hint, not the existing direct TrustTunnel implementation.
-    rep('    "1. Зарубежный сервер TrustTunnel (server). Если он уже работает, переустановка не нужна."',
-        '    "1. Direct TrustTunnel: сначала VPS-2. Hysteria2: сначала слушатель, затем узел по коду."')
-    # Use the independent local update channel. Never install a HYT release over HYTR.
-    extra='''\nself_update() { warn "HYTR alpha: обновление только проверенным автономным установщиком; автоматический релиз ещё не опубликован."; return 1; }
-gw_guard() { if hytr_is_hy2; then nft -f /etc/hytr-link/guard.nft; else hytr_tt_guard; fi; }
-ep_info() { if hytr_is_hy2; then printf '%s · 10.77.0.2:19080' "$(cf LINK_MODE)"; else hytr_tt_ep_info; fi; }
-gw_update_client() { if hytr_is_hy2; then note "Hysteria2 закреплена на 2.8.2"; else hytr_tt_update_client "$@"; fi; }
-'''
-    link=(ROOT/"hytr/link.sh").read_text()
+        '  section "3. Сервер TrustTunnel" "Используйте готовый зарубежный сервер, tt или hytr."\n  if hytr_is_link; then note "Private link: 10.77.0.2:$(cf LINK_TT_PORT); TLS hostname remains unchanged."; fi')
+    rep('  hy_valid_port "$port" || die "Порт 443 запрещён"','  hy_valid_port "$port" || die "Порт 443 запрещён"\n  if hytr_is_link && [[ $(hytr_link_get listener) == True && $((10#$port)) == "$(hytr_link_get port)" ]]; then die "Ingress UDP port conflicts with interserver link"; fi')
+    # This assertion intentionally unchanged: the existing busy-port test protects the outer listener from hopping.
+    rep('  py_install || die "Не удалось установить Python-модуль"\n  conf_load',
+        '''  py_install || die "Не удалось установить Python-модуль"
+  conf_load
+  if hytr_is_link && [[ $cmd == install ]]; then
+    hytr_link_pkgs && hytr_link_apply || die "Link setup failed; retry install or use transport repair"
+  fi
+  if [[ $cmd == transport ]]; then hytr_transport_cmd "$r"; return; fi''')
+    # Preserve the original menus; append one submenu per role, including recovery.
+    rep('mi 3 "Журнал"; mi 0 "Выход"; mpick c','mi 3 "Журнал"; mi 4 "Межсерверный транспорт"; mi 0 "Выход"; mpick c')
+    rep('        3) "$BIN" logs ;;','        3) "$BIN" logs ;; 4) hytr_transport_menu ;;')
+    rep('mi 22 "Уведомления Telegram"; mi 0 "Выход"','mi 22 "Уведомления Telegram"; mi 23 "Межсерверный транспорт"; mi 0 "Выход"')
+    rep('21) "$BIN" doctor ;; 22) "$BIN" notify ;;','21) "$BIN" doctor ;; 22) "$BIN" notify ;; 23) hytr_transport_menu ;;')
+    rep('mi 16 "Диагностика"; mi 0 "Выход"','mi 16 "Диагностика"; mi 17 "Межсерверный транспорт"; mi 0 "Выход"')
+    rep('15) "$BIN" settings ;; 16) "$BIN" doctor ;;','15) "$BIN" settings ;; 16) "$BIN" doctor ;; 17) hytr_transport_menu ;;')
+    rep('      kv "TrustTunnel" "$(dot_state trusttunnel-client)"','      kv "TrustTunnel" "$(dot_state trusttunnel-client)"\n      kv "Транспорт" "$(cf LINK_MODE direct-tt)"')
+    rep('      kv "TrustTunnel" "$(dot_state trusttunnel) · $(srv_domain)"','      kv "TrustTunnel" "$(dot_state trusttunnel) · $(srv_domain):$(srv_port)"\n      kv "Транспорт" "$(cf LINK_MODE direct-tt)"')
+    rep('  note "Журнал: hytr logs. Не публикуйте ключи и необработанные журналы."','  if hytr_is_link; then hytr_link_status; fi\n  note "Журнал: hytr logs. Не публикуйте ключи и необработанные журналы."')
+    # Preserve original self-update validation/rollback, use a separate HYTR branch channel.
+    rep('https://raw.githubusercontent.com/$TT_REPO/main/hytr/VERSION','https://raw.githubusercontent.com/$TT_REPO/hytr-dev/hytr/VERSION')
+    rep('https://github.com/$TT_REPO/releases/download/hytr-v$ver/hytr.sh.sha256','https://raw.githubusercontent.com/$TT_REPO/hytr-dev/hytr/hytr.sh.sha256')
+    rep('https://github.com/$TT_REPO/releases/download/hytr-v$ver/hytr.sh','https://raw.githubusercontent.com/$TT_REPO/hytr-dev/hytr/hytr.sh')
+    # Fresh-install rollback: do not restart units that were absent before application.
+    rep('  local -a changed=() acts=()', '  local -a changed=() acts=()\n  local -A old_active=() old_enabled=() old_load=()')
+    rep('  for line in "${changed[@]}"; do\n    IFS=\'|\' read -r f dst mode own act <<<"$line"\n    done_count=', '''  local action u
+  for action in "${acts[@]}"; do
+    case $action in restart:*|reload:*) u=${action#*:};; nginx) u=nginx;; *) continue;; esac
+    old_active[$u]=$(systemctl is-active "$u" 2>/dev/null || true)
+    old_enabled[$u]=$(systemctl is-enabled "$u" 2>/dev/null || true)
+    old_load[$u]=$(systemctl show "$u" -p LoadState --value 2>/dev/null || true)
+  done
+  for line in "${changed[@]}"; do
+    IFS='|' read -r f dst mode own act <<<"$line"
+    done_count=''')
+    rep('  if (( rc )); then\n    for ((i = done_count;', '''  if (( rc )); then
+    if (( activated )); then
+      journalctl -u trusttunnel-client -u sing-box -u trusttunnel -n 40 --no-pager >>"$LOG" 2>&1 || true
+      for u in "${!old_load[@]}"; do
+        if [[ ${old_load[$u]} == not-found || -z ${old_load[$u]} ]]; then
+          systemctl stop "$u" >>"$LOG" 2>&1 || true
+          systemctl disable "$u" >>"$LOG" 2>&1 || true
+        fi
+      done
+    fi
+    for ((i = done_count;''')
+    rep('      apply_actions "${acts[@]}" >>"$LOG" 2>&1 || rollback_rc=1', '''      systemctl daemon-reload >>"$LOG" 2>&1 || rollback_rc=1
+      for u in "${!old_load[@]}"; do
+        [[ ${old_load[$u]} != not-found && -n ${old_load[$u]} ]] || continue
+        if [[ ${old_enabled[$u]} == disabled ]]; then systemctl disable "$u" >>"$LOG" 2>&1 || rollback_rc=1; fi
+        if [[ ${old_active[$u]} == active ]]; then systemctl restart "$u" >>"$LOG" 2>&1 || rollback_rc=1
+        else systemctl stop "$u" >>"$LOG" 2>&1 || rollback_rc=1; fi
+      done''')
+    rep('  err "Нет выхода через TrustTunnel"; return 1','  journalctl -u trusttunnel-client -u sing-box -n 40 --no-pager >>"$LOG" 2>&1 || true\n  err "Нет выхода через TrustTunnel"; return 1')
     code=(ROOT/"hytr/link.py").read_text().rstrip()
-    if "HYTR_LINK_PY_EOF" in code.splitlines(): raise ValueError("Unsafe heredoc marker")
-    rep('\nmain "$@"\n','\n'+extra+'\n'+link+'\nhytr_link_python() {\n  cat <<\'HYTR_LINK_PY_EOF\'\n'+code+'\nHYTR_LINK_PY_EOF\n}\nmain "$@"\n')
-    # Ensure Python module is compiled and installed with the new content fingerprint.
-    start="  cat <<'HYTR_PY_EOF'\n"
-    if start not in s: start="  cat <<'HYTR_PY_EOF'\n" # actual original heredoc uses two spaces
-    py=s.split(start,1)[1].split("\nHYTR_PY_EOF\n",1)[0]+"\n"
+    link=(ROOT/"hytr/link.sh").read_text()
+    rep('\nmain "$@"\n','\n'+link+'\nhytr_link_python() {\n  cat <<\'HYTR_LINK_PY_EOF\'\n'+code+'\nHYTR_LINK_PY_EOF\n}\nmain "$@"\n')
+    py=s.split("  cat <<'HYTR_PY_EOF'\n",1)[1].split("\nHYTR_PY_EOF\n",1)[0]+"\n"
     compile(py,"tt.py","exec")
     compile(code,"link.py","exec")
     s=re.sub(r"(?m)^PY_SHA=[a-f0-9]+$", "PY_SHA="+hashlib.sha256(py.encode()).hexdigest()[:16],s,count=1)

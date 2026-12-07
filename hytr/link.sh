@@ -1,8 +1,6 @@
 # HYTR transport integration, experimental; shared HYT paths are exclusive.
 HYTR_LINK=/etc/hytr-link
-hytr_is_hy2() { [[ $(cf LINK_MODE) == direct-hy2 || $(cf LINK_MODE) == reverse-hy2 ]]; }
-hytr_unit() { if hytr_is_hy2; then echo hytr-transport; else echo trusttunnel-client; fi; }
-hytr_guard_table() { if hytr_is_hy2; then echo hytr_link; else echo tt_guard; fi; }
+hytr_is_link() { [[ $(cf LINK_MODE) == direct-hy2 || $(cf LINK_MODE) == reverse-hy2 ]]; }
 hytr_link_get() { python3 -c 'import json,sys; print(json.load(open("/etc/hytr-link/meta.json"))[sys.argv[1]])' "$1"; }
 hytr_link_check() { [[ -s $HYTR_LINK/meta.json ]] && systemctl is-active --quiet wg-quick@wg-hytr && systemctl is-active --quiet hytr-transport && nft list table inet hytr_link >/dev/null; }
 hytr_link_binary() {
@@ -24,28 +22,51 @@ hytr_link_pkgs() {
   command -v wg >/dev/null && command -v wg-quick >/dev/null || return 1
   getent group hytr-link >/dev/null || groupadd -r hytr-link || return 1
   id hytr-link >/dev/null 2>&1 || useradd -r -M -g hytr-link -s /sbin/nologin hytr-link || return 1
-  getent group hytr-exit >/dev/null || groupadd -r hytr-exit || return 1
-  id hytr-exit >/dev/null 2>&1 || useradd -r -M -g hytr-exit -s /sbin/nologin hytr-exit || return 1
-  [[ $(id -u hytr-link) != 0 && $(id -u hytr-exit) != 0 && $(id -gn hytr-link) == hytr-link && $(id -gn hytr-exit) == hytr-exit ]] || return 1
+  [[ $(id -u hytr-link) != 0 && $(id -gn hytr-link) == hytr-link ]] || return 1
   [[ -x /usr/local/bin/hytr-hysteria ]] || hytr_link_binary || return 1
-  [[ -x $SB_BIN ]] || sb_install "$SB_PINNED" || return 1
+  return 0
 }
 hytr_link_preflight() {
   local p=$1
   [[ ! -e /etc/wireguard/wg-hytr.conf && ! -e /etc/systemd/system/hytr-transport.service ]] || return 1
   local busy q
-  busy=$(ss -H -lnt 'sport = :19080') && [[ -z $busy ]] || return 1
   for q in 51820 51821 $p; do
     [[ $q != 0 ]] || continue
     busy=$(ss -H -lun "sport = :$q") && [[ -z $busy ]] || return 1
   done
   ip -j -4 route show table main | python3 -c 'import ipaddress as i,json,sys; n=i.ip_network("10.77.0.0/30"); sys.exit(any(r.get("dst") not in (None,"default") and i.ip_network(r["dst"],strict=False).overlaps(n) for r in json.load(sys.stdin)))'
 }
+hytr_overlay_firewall() {
+  local port=$1 zone proto rule
+  case $(fw_kind) in
+    ufw)
+      for proto in tcp udp; do
+        ufw allow in on wg-hytr from 10.77.0.1 to 10.77.0.2 port "$port" proto "$proto" comment hytr-overlay >>"$LOG" 2>&1 || return 1
+      done ;;
+    firewalld)
+      zone=$(firewall-cmd --get-zone-of-interface=wg-hytr 2>/dev/null) || zone=
+      [[ -n $zone && $zone != "no zone" ]] || zone=$(firewall-cmd --get-default-zone) || return 1
+      [[ $zone =~ ^[a-zA-Z0-9_-]+$ ]] || return 1
+      for proto in tcp udp; do
+        rule="rule family=\"ipv4\" source address=\"10.77.0.1/32\" destination address=\"10.77.0.2/32\" port port=\"$port\" protocol=\"$proto\" accept"
+        local scope
+        for scope in runtime permanent; do
+          local -a opts=(--zone="$zone")
+          [[ $scope != permanent ]] || opts+=(--permanent)
+          if ! firewall-cmd "${opts[@]}" --query-rich-rule="$rule" >/dev/null 2>&1; then
+            firewall-cmd "${opts[@]}" --add-rich-rule="$rule" >>"$LOG" 2>&1 || return 1
+            printf '%s|%s|%s\n' "$scope" "$zone" "$rule" >>"$HYTR_LINK/firewall" || return 1
+          fi
+        done
+      done ;;
+  esac
+}
 hytr_link_apply() {
-  local listener role port action nftbin
-  listener=$(hytr_link_get listener) && role=$(hytr_link_get role) && port=$(hytr_link_get port) || return 1
+  local listener r port tt_port action nftbin
+  [[ $(hytr_link_get schema) == 2 ]] || return 1
+  listener=$(hytr_link_get listener) && r=$(hytr_link_get role) && port=$(hytr_link_get port) && tt_port=$(hytr_link_get tt_port) || return 1
   [[ $listener == True || $listener == False ]] || return 1
-  [[ $role == "$(role)" ]] || return 1
+  [[ $r == "$(role)" && $tt_port == "$(cf LINK_TT_PORT)" ]] || return 1
   [[ $port =~ ^[0-9]{4,5}$ ]] || return 1
   action=client; [[ $listener != True ]] || action=server
   nftbin=$(command -v nft) || return 1
@@ -60,7 +81,7 @@ hytr_link_apply() {
   cat >/etc/systemd/system/hytr-link-guard.service <<EOF
 [Unit]
 Description=HYTR private link firewall
-Before=wg-quick@wg-hytr.service hytr-transport.service hytr-exit.service
+Before=wg-quick@wg-hytr.service hytr-transport.service
 After=firewalld.service ufw.service
 [Service]
 Type=oneshot
@@ -95,51 +116,12 @@ PrivateTmp=yes
 WantedBy=multi-user.target
 EOF
   "$nftbin" -c -f "$HYTR_LINK/guard.nft" || return 1
-  if [[ $role == server ]]; then
-    chown root:hytr-exit "$HYTR_LINK/exit.json" && chmod 640 "$HYTR_LINK/exit.json" || return 1
-    "$SB_BIN" check -c "$HYTR_LINK/exit.json" || return 1
-    cat >/etc/systemd/system/hytr-exit.service <<EOF
-[Unit]
-Description=HYTR private egress
-Requires=wg-quick@wg-hytr.service hytr-link-guard.service
-After=wg-quick@wg-hytr.service hytr-link-guard.service
-[Service]
-User=hytr-exit
-Group=hytr-exit
-StateDirectory=hytr-exit
-WorkingDirectory=/var/lib/hytr-exit
-ExecStart=$SB_BIN -D /var/lib/hytr-exit run -c $HYTR_LINK/exit.json
-Restart=always
-RestartSec=3
-NoNewPrivileges=yes
-ProtectSystem=strict
-ProtectHome=yes
-PrivateTmp=yes
-[Install]
-WantedBy=multi-user.target
-EOF
-  fi
   systemctl daemon-reload && systemctl enable --now hytr-link-guard.service && systemctl restart hytr-link-guard.service || return 1
   systemctl enable --now wg-quick@wg-hytr.service || return 1
   if [[ $listener == True ]]; then fw_open "$port/udp" || return 1; fi
-  if [[ $role == server ]]; then
-    # Narrow overlay allowance in addition to the mandatory independent nft guard.
-    case $(fw_kind) in
-      ufw) ufw allow in on wg-hytr from 10.77.0.1 to 10.77.0.2 port 19080 proto tcp comment hytr-overlay >>"$LOG" 2>&1 || return 1;;
-      firewalld)
-        local zone rule
-        zone=$(firewall-cmd --get-zone-of-interface=wg-hytr 2>/dev/null) || zone=
-        [[ -n $zone && $zone != "no zone" ]] || zone=$(firewall-cmd --get-default-zone) || return 1
-        rule='rule family="ipv4" source address="10.77.0.1/32" destination address="10.77.0.2/32" port port="19080" protocol="tcp" accept'
-        firewall-cmd --permanent --zone="$zone" --query-rich-rule="$rule" >/dev/null 2>&1 || firewall-cmd --permanent --zone="$zone" --add-rich-rule="$rule" >>"$LOG" 2>&1 || return 1
-        firewall-cmd --zone="$zone" --query-rich-rule="$rule" >/dev/null 2>&1 || firewall-cmd --zone="$zone" --add-rich-rule="$rule" >>"$LOG" 2>&1 || return 1;;
-    esac
-    systemctl enable --now hytr-exit.service || return 1
-  fi
+  if [[ $r == server ]]; then hytr_overlay_firewall "$tt_port" || return 1; fi
   systemctl enable --now hytr-transport.service || return 1
-  unit_up hytr-transport 10 || return 1
-  if [[ $role == server ]]; then unit_up hytr-exit 10 || return 1; fi
-  hytr_link_check
+  unit_up hytr-transport 10 && hytr_link_check
 }
 hytr_code() {
   [[ -s $HYTR_LINK/code && -t 1 ]] || { warn "Код доступен только на узле-слушателе в терминале."; return 1; }
@@ -147,17 +129,66 @@ hytr_code() {
   cat "$HYTR_LINK/code"
 }
 hytr_link_status() {
-  section "HYTR transport" "$(cf LINK_MODE) · $(role) · $(hytr_link_get obfs)"
-  systemctl is-active hytr-link-guard wg-quick@wg-hytr hytr-transport || true
-  [[ $(role) != server ]] || systemctl is-active hytr-exit || true
+  section "Межсерверный транспорт" "$(cf LINK_MODE direct-tt) · $(role)"
+  if ! hytr_is_link; then kv "TrustTunnel" "$(if [[ $(role) == server ]]; then dot_state trusttunnel; else dot_state trusttunnel-client; fi)"; return; fi
+  kv "Обфускация" "$(hytr_link_get obfs)"
+  kv "Внешний UDP" "$(hytr_link_get ip):$(hytr_link_get port)"
+  kv "TrustTunnel" "10.77.0.2:$(cf LINK_TT_PORT)"
+  local u
+  for u in hytr-link-guard wg-quick@wg-hytr hytr-transport; do kv "$u" "$(dot_state "$u")"; done
+  if nft list table inet hytr_link >/dev/null 2>&1; then ok "Link guard"; else err "Link guard missing"; fi
   wg show wg-hytr latest-handshakes || true
   wg show wg-hytr transfer || true
   if [[ $(role) == gateway && -s $HY_CONFIG ]]; then kv "Выход через туннель" "$(gw_exit_ip || echo недоступен)"; fi
 }
+hytr_transport_cmd() {
+  local c=${1:-status}
+  case $c in status|doctor) hytr_link_status; return;; esac
+  hytr_is_link || { note "Direct TrustTunnel: используйте основные пункты HYTR."; return 1; }
+  case $c in
+    code) hytr_code;;
+    restart) systemctl restart hytr-transport;;
+    enable|repair) hytr_link_pkgs && hytr_link_apply;;
+    stop) systemctl disable --now hytr-transport;;
+    logs) journalctl -u hytr-transport -u wg-quick@wg-hytr -u hytr-link-guard -n 60 --no-pager;;
+    components) /usr/local/bin/hytr-hysteria version; wg --version;;
+    *) err "transport status|doctor|code|restart|enable|stop|repair|logs|components"; return 1;;
+  esac
+}
+hytr_transport_menu() {
+  local c
+  while :; do
+    conf_load; banner "Межсерверный транспорт" "$(cf LINK_MODE direct-tt)"
+    mi 1 "Состояние и диагностика"
+    if hytr_is_link; then
+      mi 2 "Код подключения (слушатель)"
+      mi 3 "Перезапустить транспорт"
+      mi 4 "Запустить / восстановить"
+      mi 5 "Остановить транспорт"
+      mi 6 "Журнал транспорта"
+      mi 7 "Версии компонентов"
+    fi
+    mi 0 "Назад"; mpick c
+    case $c in
+      0|q|Q|"") return 0;;
+      1) "$BIN" transport status;;
+      2) "$BIN" transport code;;
+      3) "$BIN" transport restart;;
+      4) "$BIN" transport repair;;
+      5) yesno "Остановить межсерверный транспорт?" n && "$BIN" transport stop;;
+      6) "$BIN" transport logs;;
+      7) "$BIN" transport components;;
+      *) warn "Неизвестный пункт";;
+    esac
+    pause
+  done
+}
+hytr_outer_port() { v_port "$1" && (( 10#$1 >= 1024 && 10#$1 != 4433 && 10#$1 != 51820 && 10#$1 != 51821 )); }
+hytr_inner_port() { srv_valid_port "$1" && (( 10#$1 != 51820 && 10#$1 != 51821 && 10#$1 != outer_port )); }
 hytr_link_prepare() {
-  local action=$1 mode= obfs= ip= port= code= r
+  local action=$1 mode= obfs= ip= outer_port= tt_port= code= r
   [[ $EUID == 0 ]] || die "Нужны права root"
-  [[ ! -e $CONF && ! -e $HYTR_LINK && ! -e /etc/rp && ! -e /usr/local/sbin/rp && ! -e /usr/local/sbin/hyt && ! -e /usr/local/sbin/tt && ! -e /usr/local/sbin/tt-hy2 && ! -e /usr/local/sbin/tt-ovpn && ! -e /etc/sing-box/config.json && ! -e $TT_DIR && ! -e $TTC_DIR ]] || die "Требуется чистый VPS (Teleport допускается)"
+  [[ ! -e $CONF && ! -e $HYTR_LINK && ! -e /etc/rp && ! -e /usr/local/sbin/rp && ! -e /usr/local/sbin/hytr && ! -e /usr/local/sbin/hyt && ! -e /usr/local/sbin/tt && ! -e /usr/local/sbin/tt-hy2 && ! -e /usr/local/sbin/tt-ovpn && ! -e /etc/sing-box/config.json && ! -e $TT_DIR && ! -e $TTC_DIR ]] || die "Требуется чистый VPS (Teleport допускается)"
   [[ -d /run/systemd/system ]] || die "Требуется systemd"
   exec 8>/run/hytr-link-setup.lock
   flock -n 8 || die "Настройка уже выполняется"
@@ -167,75 +198,45 @@ hytr_link_prepare() {
   install -d -m 700 "$ETC" && install -d -m 755 "$STATE" && touch "$LOG" && chmod 600 "$LOG" || die "Каталоги"
   pkg_install python3 ca-certificates curl util-linux || die "Базовые зависимости"
   if [[ $action == join ]]; then
-    IFS= read -r -s -p "Pairing code: " code || return 1; echo
+    IFS= read -r -s -p "Pairing code (H2-...): " code || return 1; echo
     printf '%s' "$code" | python3 -c "$(hytr_link_python)" inspect >/dev/null || die "Неверный код"
-    port=0
+    outer_port=0
   else
     mode=$action
     choose obfs "Межсерверная обфускация" none "none|Без обфускации|" "salamander|Salamander|"
     ask ip "Публичный IPv4 этого VPS" "$(public_ip)" '^[0-9.]+$' "IPv4"
-    ask port "UDP-порт транспорта" 4444 "" "1024-65535, кроме 4433/19080/51820/51821" v_port
-    port=$((10#$port))
-    (( port >= 1024 && port != 4433 && port != 19080 && port != 51820 && port != 51821 )) || die "Недопустимый порт"
+    ask outer_port "UDP-порт межсерверного транспорта" 4444 "" "1024-65535, кроме 4433/51820/51821" hytr_outer_port
+    outer_port=$((10#$outer_port))
+    ask tt_port "Порт TrustTunnel на VPS-2 (TCP + UDP)" 8443 "" "Допустимый свободный порт, отличный от порта транспорта" hytr_inner_port
+    tt_port=$((10#$tt_port))
   fi
   hytr_link_pkgs || die "Компоненты HYTR не установлены"
-  hytr_link_preflight "$port" || die "Конфликт портов, сети 10.77.0.0/30 или существующего WG"
+  hytr_link_preflight "$outer_port" || die "Конфликт портов, сети 10.77.0.0/30 или существующего WG"
   if [[ $action == join ]]; then
     printf '%s' "$code" | python3 -c "$(hytr_link_python)" join || die "Не удалось создать конфигурацию"
     unset code
   else
-    python3 -c "$(hytr_link_python)" listen "$mode" "$obfs" "$ip" "$port" || die "Не удалось создать конфигурацию"
+    python3 -c "$(hytr_link_python)" listen "$mode" "$obfs" "$ip" "$outer_port" "$tt_port" || die "Не удалось создать конфигурацию"
   fi
-  r=$(hytr_link_get role) && mode=$(hytr_link_get mode) || die "Метаданные"
-  install -m 755 "${BASH_SOURCE[0]}" "$BIN.new" && mv -f "$BIN.new" "$BIN" || die "Установка команды"
-  conf_set EDITION hytr ROLE "$r" LINK_MODE "$mode" LINK_UUID "$(hytr_link_get uuid)" || die "Сохранение параметров"
-  if ! hytr_link_apply; then die "Транспорт не запущен. Для повторной попытки: hytr install"; fi
-  printf '\nHYTR: link services started. This does not prove end-to-end connectivity.\n'
-  if [[ $action != join ]]; then hytr_code; printf 'Second VPS: select 4 (Join by pairing code), or run bash hytr.sh join.\n'; fi
-  if [[ $r == gateway ]]; then printf 'After both VPS are ready: hytr install\n'; else printf 'Management: hytr\n'; fi
-}
-hytr_exit_menu() {
-  local c
-  while :; do
-    cls; printf '\nHYTR %s | exit | %s\n--------------------------------------------------\n' "$SELF_VERSION" "$(cf LINK_MODE)"
-    printf '1. Status\n2. Restart link\n3. Pairing code (listener only)\n4. Logs\n5. Stop\n6. Start / recover\n7. Component versions\n0. Exit\n'
-    IFS= read -r -p "Select: " c || return 0
-    case $c in
-      1) "$BIN" status;; 2) "$BIN" restart-link;; 3) "$BIN" code;; 4) "$BIN" logs;;
-      5) IFS= read -r -p "Stop egress? [y/N] " c; [[ $c != y && $c != Y ]] || "$BIN" disable;; 6) "$BIN" enable;; 7) "$BIN" components;;
-      0|q|Q|"") return 0;; *) warn "Неизвестный пункт";;
-    esac
-    pause
-  done
-}
-hytr_exit_main() {
-  [[ $EUID == 0 ]] || die "Нужны права root"
-  case ${1:-menu} in
-    menu) [[ -t 0 && -t 1 ]] && hytr_exit_menu || hytr_link_status;;
-    status|doctor) hytr_link_status;;
-    code) hytr_code;;
-    install|enable|apply) hytr_link_pkgs && hytr_link_apply || die "Не удалось применить транспорт";;
-    restart-link) systemctl restart hytr-transport hytr-exit;;
-    disable) systemctl disable --now hytr-exit hytr-transport;;
-    logs) journalctl -u hytr-transport -u hytr-exit -n 40 --no-pager;;
-    components) /usr/local/bin/hytr-hysteria version; "$SB_BIN" version; wg --version;;
-    *) die "Команды выхода: status, install, enable, disable, restart-link, code, logs, components";;
-  esac
+  r=$(hytr_link_get role) && mode=$(hytr_link_get mode) && tt_port=$(hytr_link_get tt_port) || die "Метаданные"
+  if [[ ! ${BASH_SOURCE[0]} -ef $BIN ]]; then install -m 755 "${BASH_SOURCE[0]}" "$BIN.new" && mv -f "$BIN.new" "$BIN" || die "Установка команды"; fi
+  conf_set EDITION hytr ROLE "$r" LINK_SCHEMA 2 LINK_MODE "$mode" LINK_TT_PORT "$tt_port" || die "Сохранение параметров"
+  hytr_link_apply || die "Транспорт не запущен. Для повторной попытки: hytr install"
+  ok "Службы транспорта запущены; сквозная связь ещё не подтверждена."
+  if [[ $action != join ]]; then hytr_code; note "Второй VPS: пункт 4 или bash hytr.sh join"; fi
+  exec 8>&-
+  if [[ $r == server || $action == join ]]; then
+    hytr_original_main install "$r"
+  else
+    note "После установки VPS-2: hytr install (полный мастер HYT)."
+  fi
 }
 main() {
   local c cmd=${1:-}
   case $cmd in version|--version|help|--help|-h) hytr_original_main "$@"; return;; esac
   conf_load
   if [[ $(cf EDITION) == hytr ]]; then
-    if hytr_is_hy2; then
-      if [[ $(role) == server ]]; then hytr_exit_main "$@"; return; fi
-      case $cmd in
-        code) hytr_code; return;;
-        restart-link|repin) systemctl restart hytr-transport; return;;
-        endpoint) hytr_code; return;;
-        install) hytr_link_pkgs && hytr_link_apply || die "Не удалось запустить транспорт";;
-      esac
-    fi
+    if hytr_is_link && [[ $(cf LINK_SCHEMA) != 2 ]]; then die "Старая alpha.1 несовместима с новой схемой; требуется чистая установка обоих VPS."; fi
     hytr_original_main "$@"; return
   fi
   if [[ -e $CONF || -e /usr/local/sbin/hyt || -e /etc/rp || -e /usr/local/sbin/rp || -e $HYTR_LINK ]]; then die "Обнаружена существующая установка. HYTR требует отдельный VPS."; fi
@@ -245,19 +246,22 @@ main() {
   fi
   if [[ $cmd == install || ( -z $cmd && -t 0 && -t 1 ) ]]; then
     [[ $EUID == 0 ]] || die "Нужны права root"
-    if [[ -t 0 ]]; then
-      printf '\nHYTR %s | EXPERIMENTAL\n--------------------------------------------------\n' "$SELF_VERSION"
-      printf '1. Direct TrustTunnel (H2/H3)   - VPS-2 first\n2. Reverse Hysteria2           - VPS-1 first\n3. Direct Hysteria2            - VPS-2 first\n4. Join by pairing code         - second VPS\n0. Exit\n'
-      IFS= read -r -p "Select [1]: " c || return 0
-      case $c in ""|1) c=direct-tt;; 2) c=reverse-hy2;; 3) c=direct-hy2;; 4) c=join;; 0) c=exit;; esac
+    if [[ -t 0 && -z ${2:-} ]]; then
+      banner "Hysteria2 + TrustTunnel + Reverse" "HYTR $SELF_VERSION · experimental"
+      mi 1 "Direct TrustTunnel" "HYT: VPS-2 first"
+      mi 2 "Reverse interserver link" "VPS-1 first"
+      mi 3 "Direct interserver link" "VPS-2 first"
+      mi 4 "Join by pairing code" "second VPS"
+      mi 0 "Exit"
+      mpick c
       case $c in
-        direct-tt) hytr_original_main install "${2:-}";;
-        reverse-hy2|direct-hy2|join) hytr_link_prepare "$c";;
-        exit) return 0;;
-        *) return 1;;
+        1|"") hytr_original_main install;;
+        2) hytr_link_prepare reverse-hy2;;
+        3) hytr_link_prepare direct-hy2;;
+        4) hytr_link_prepare join;;
+        0|q|Q) return 0;;
+        *) err "Invalid choice"; return 1;;
       esac
-    else
-      hytr_original_main "$@"
-    fi
+    else hytr_original_main "$@"; fi
   else hytr_original_main "$@"; fi
 }

@@ -56,6 +56,43 @@ def main():
         core = replace_once(core,func(core,name),"")
     core = core.replace("ufw status 2>/dev/null", "LC_ALL=C ufw status 2>/dev/null")
     srv = read("src/lib/server.sh")
+    # HYT only: choose the foreign endpoint port before checking listeners.
+    # Shared TT source and all gateway behavior stay unchanged.
+    srv = replace_once(srv, 'srv_port() { cf PORT 443; }\n', '''srv_port() { cf PORT 443; }
+srv_port_suffix() { [[ $1 == 443 ]] || printf ':%s' "$1"; return 0; }
+srv_valid_port() {
+  v_port "$1" && (( 10#$1 != 80 && 10#$1 != DECOY_PORT && 10#$1 != 1987 ))
+}
+srv_select_port() {
+  section "Порт зарубежного сервера" "TrustTunnel слушает выбранный порт TCP и UDP. По умолчанию 443." "80/tcp нужен для ACME; 8008 и 1987 — внутренние порты."
+  local default_port
+  default_port=$(cf PORT 443)
+  if [[ -n ${PORT:-} ]]; then
+    srv_valid_port "$PORT" || die "Недопустимый порт TrustTunnel: $PORT"
+  else
+    PORT=
+    ask PORT "Порт TrustTunnel (TCP + UDP)" "$default_port" "" "Порт 1–65535, кроме 80, 8008 и 1987" srv_valid_port
+  fi
+  PORT=$((10#$PORT))
+}
+''')
+    srv = replace_once(srv, '  for p in 80 443; do', '  for p in 80 "$PORT"; do')
+    srv = replace_once(srv, 'Порты 80 и 443 нужны серверу', 'Порты 80 и $PORT нужны серверу')
+    srv = replace_once(srv, '  who=$(port_users udp 443)', '  who=$(port_users udp "$PORT")')
+    srv = replace_once(srv, 'Порт 443/udp занят', 'Порт $PORT/udp занят')
+    srv = replace_once(srv, '  ok "Порты 80 и 443 свободны"', '  ok "Проверка портов 80/tcp и $PORT tcp+udp завершена"')
+    srv = replace_once(srv, '  srv_preflight_ports\n  srv_questions', '  srv_select_port\n  srv_preflight_ports\n  srv_questions')
+    srv = replace_once(srv, '  local ip r existing t dd p ac', '  local ip r existing t dd ac')
+    srv = replace_once(srv, '  PORT=${PORT:-$(cf PORT 443)}; THEME=', '  THEME=')
+    srv = replace_once(srv, 'Дополнительные параметры (порт, сайт-заглушка, сертификаты)?', 'Дополнительные параметры (сайт-заглушка, сертификаты)?')
+    srv = replace_once(srv, '    section "Порт" "443 — как у любого сайта. Другой порт заметнее."\n'
+        '    p=$PORT; PORT=; ask PORT "Порт" "$p" "" "Число от 1 до 65535" v_port; PORT=$((10#$PORT))\n', '')
+    # The decoy redirect and displayed website URL must include a non-default port.
+    srv = replace_once(srv, r'https://\$host\$request_uri', r'https://\$host$(srv_port_suffix "$(srv_port)")\$request_uri')
+    srv = replace_once(srv, 'https://$(cf DECOY_DOMAIN "$(srv_domain)") в браузере', 'https://$(cf DECOY_DOMAIN "$(srv_domain)")$(srv_port_suffix "$(srv_port)") в браузере')
+    srv = replace_once(srv, 'chk "https://$d открывается', 'chk "https://$d$(srv_port_suffix "$(srv_port)") открывается')
+    srv = replace_once(srv, 'https://${DECOY_DOMAIN:-$DOMAIN} · тема:', 'https://${DECOY_DOMAIN:-$DOMAIN}$(srv_port_suffix "$PORT") · тема:')
+    srv = replace_once(srv, 'https://${DECOY_DOMAIN:-$DOMAIN} — обычный сайт', 'https://${DECOY_DOMAIN:-$DOMAIN}$(srv_port_suffix "$PORT") — обычный сайт')
     srv = replace_once(srv, 'fw_open 80/tcp "$PORT/tcp" "$PORT/udp"; ok', 'fw_open 80/tcp "$PORT/tcp" "$PORT/udp" || die "Не удалось открыть порты"; ok')
     srv = replace_once(srv, 'fw_close "$(srv_port)/tcp" "$(srv_port)/udp"', 'fw_close "$(srv_port)/tcp" "$(srv_port)/udp" 80/tcp || return 1')
     srv = replace_once(srv, "pkg_install qrencode || true", "pkg_install qrencode || return 1")

@@ -1,33 +1,20 @@
-# HYTR 0.1.0-alpha.1 — экспериментальная автономная редакция
+# HYTR 0.2.0 — experimental
+HYT 1.2.3 (816f7e2132337ea7f78143603a56dc0ee03d515a) plus an independent interserver transport. This is a new schema, not an upgrade of 0.1.0-alpha.1. Clean VPS required. Main/HYT releases are unchanged.
 
-**Статус: полевые испытания, не production.** На основе HYT 1.2.2 (23b489c) и схемы HY2/WG из RP. Не устанавливать поверх HYT, TT, RP или другого sing-box. Teleport допускается; его конфигурация не изменяется. ОС: Debian/Ubuntu или Rocky Linux, systemd, x86_64/aarch64, root. Новая ветка, main и релизы HYT не изменяются.
+All HYT menus, TrustTunnel server users, keys, native links, certificate management, settings, diagnostics, DNS, SRS, ingress Hysteria2, port hopping, update mechanisms, component management and watchdog are retained. The transport submenu is additive. In link mode native public TT links are intentionally not externally reachable; gateway key import preserves hostname/TLS verification and pins only the private address.
 
-## Установка
+- Direct TrustTunnel: original HYT; VPS-2 first.
+- Reverse link: VPS-1 first, option 2. Choose outer UDP port and TT port (default 8443). Copy the secret H2 code. VPS-2 option 4: enter code, complete the full TrustTunnel server wizard. Obtain the normal TT key or use manual hostname, account, password and matching TT port. VPS-1: `hytr install`, full Hysteria2 gateway wizard.
+- Direct link: VPS-2 option 3, complete server wizard. VPS-1 option 4, complete gateway wizard.
+- Transport submenu: gateway 23, server 17, incomplete installation 4. Status, pairing code, restart, repair, stop, log, versions. No migration between modes in place.
 
-После успешной проверки в этой ветке создаются `hytr/hytr.sh` и `hytr/hytr.sh.sha256`. На каждом VPS от root:
+Link mode uses a private WG overlay (10.77.0.1/30, 10.77.0.2/30, no default route) carried by HY2 UDP forwarding. Original TrustTunnel HTTP/2 or HTTP/3 runs within the overlay. No VLESS replacement or synthetic egress service. The foreign TT port is restricted to loopback/private overlay by nft; ACME still uses public TCP/80. Public UDP listener belongs only to the designated link listener. TLS verification remains mandatory for TT; HY2 uses pinned leaf. Pairing code includes shared seed and is reusable, secret, incompatible with H1 codes.
 
+Installation after verified CI publication:
 ```bash
-curl -fLO https://raw.githubusercontent.com/fLex0id/trusttunnel-gateway/hytr-dev/hytr/hytr.sh
-curl -fLO https://raw.githubusercontent.com/fLex0id/trusttunnel-gateway/hytr-dev/hytr/hytr.sh.sha256
+curl -4fLO https://raw.githubusercontent.com/fLex0id/trusttunnel-gateway/hytr-dev/hytr/hytr.sh &&
+curl -4fLO https://raw.githubusercontent.com/fLex0id/trusttunnel-gateway/hytr-dev/hytr/hytr.sh.sha256 &&
 sha256sum -c hytr.sh.sha256 && bash -n hytr.sh && bash hytr.sh
 ```
 
-Команда управления после установки: `hytr`. Не используйте hyt update для HYTR. Для alpha автообновление скрипта отключено, версии компонентов Hysteria2 2.8.2 и sing-box 1.14.6 закреплены при новой установке. Доступ к GitHub и репозиториям пакетов необходим. Общие пути /etc/tt и /etc/sing-box сознательно остаются эксклюзивными.
-
-### Reverse Hysteria2
-1. VPS-1: выберите 2. Reverse Hysteria2, обфускацию (none или Salamander), публичный IPv4 и UDP/4444. Сохраните секретный код H1-… (79 символов).
-2. VPS-2: тот же скрипт, пункт 4 «Join by pairing code», или запустите `bash hytr.sh join`. Введите только код. Роль определяется автоматически, FQDN VPS-2 не требуется.
-3. VPS-1: `hytr install`. Обычное меню HYT для Hysteria2-клиентов, сертификата (включая Teleport), DNS и SRS. Вход по умолчанию UDP/4433, 443 не меняется. При недоступном зарубежном выходе установка шлюза не подтверждается.
-4. `hytr status`, `hytr doctor`, `hytr` для управления. VPS-2: `hytr status` / `hytr logs`.
-
-### Direct Hysteria2
-Сначала VPS-2: Direct · Hysteria2. Затем VPS-1: «Подключиться по коду», после запуска — `hytr install`. Тот же транспорт и overlay, только направление инициирования меняется. Это даёт контролируемое A/B-сравнение с Reverse.
-
-### Direct TrustTunnel
-Исходный алгоритм HYT: сначала зарубежный TrustTunnel server, затем gateway. HTTP/2 или HTTP/3; штатные ttgw:/tt://, ручной ввод, сертификаты, DNS, списки, управление пользователями. Режим выбирается через меню.
-
-## Устройство
-HY2 transport переносит WireGuard UDP, WG overlay 10.77.0.0/30 не добавляет default route. На VPS-2 отдельный sing-box VLESS TCP 10.77.0.2:19080 (без TLS: находится внутри WireGuard + Hysteria2), XUDP для UDP. Внешний UDP/4444 только на слушателе; внутренние WG 51820/51821 закрываются от внешней сети. Сертификат межсерверного HY2 закреплён SHA256 leaf, токен секретен. На VPS-1 маркированный outbound разрешён только на wg-hytr к 10.77.0.2:19080. VPS-2: непривилегированный процесс egress, запрет приватных/локальных сетей и IPv6 через nftables. Маршрутизация/DNS/клиентский Hysteria2 наследуются из HYT.
-
-## Проверки и ограничения
-CI компилирует встроенный Python, проверяет Bash, тестирует генераторы и код сопряжения, повторяет исходные статические регрессии HYT. Это не доказательство работоспособности на реальных VPS и не гарантия обхода DPI. Полный двухсерверный тест, перезагрузка, взаимодействие с SELinux, сторонними firewall и UDP клиентами остаются полевыми испытаниями. Для alpha нет автоматического обновления, полной деинсталляции, смены топологии на месте, TrustTunnel Reverse. Удаление пары/ротация кода требует отдельной процедуры; используйте снимки VPS. Не публикуйте H1-код, конфиги, сырые журналы. Уведомления Telegram наследуют штатное поведение HYT, включая возможность прямого выхода самого сервера для уведомлений.
+Not production-approved. Keep VNC and snapshots. No automatic migration or complete uninstaller. Actual public network, Rocky SELinux, provider firewall and reboot must be validated on the deployment pair. Shared system paths are exclusive. Teleport is not modified. Do not publish pairing codes or credentials. The rollback changes cover newly created systemd units; not a full OS transaction.

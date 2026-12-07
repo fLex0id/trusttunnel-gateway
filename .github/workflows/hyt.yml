@@ -75,7 +75,7 @@ jobs:
       - name: Systemd and firewall lifecycle
         run: sudo env GITHUB_ACTIONS=true bash tests/check_hyt_install.sh "$RUNNER_TEMP/tt-bins"
       - name: Foreign role clean installation
-        run: sudo env GITHUB_ACTIONS=true bash tests/check_hyt_server.sh
+        run: sudo env GITHUB_ACTIONS=true HYT_TEST_SERVER_PORT=${{ matrix.os == 'ubuntu-24.04' && '443' || '8443' }} bash tests/check_hyt_server.sh
   second-pass:
     needs: [syntax, integration]
     runs-on: ubuntu-24.04
@@ -109,4 +109,4 @@ jobs:
           if gh release view "$tag" >/dev/null 2>&1; then exit 0; fi
           cd dist
           sha256sum -c hyt.sh.sha256
-          gh release create "$tag" hyt.sh hyt.sh.sha256 --target "$GITHUB_SHA" --title "Hysteria2 + TrustTunnel standalone $version" --prerelease --latest=false --notes "Standalone two-role edition; UDP/4433, optional Salamander and port hopping (off by default), reserved 443 on the gateway, original split DNS/SRS, native tt:// and ttgw: import, manual endpoint entry, read-only role-aware management menus, recovery menu, actual installed CLI regression tests, automatic Teleport ACME cache synchronization, independent update."
+          gh release create "$tag" hyt.sh hyt.sh.sha256 --target "$GITHUB_SHA" --title "Hysteria2 + TrustTunnel standalone $version" --prerelease --latest=false --notes "Foreign server port selection before preflight (TCP + UDP, default 443); standalone two-role edition; UDP/4433, optional Salamander and port hopping (off by default), reserved 443 on the gateway, original split DNS/SRS, native tt:// and ttgw: import, manual endpoint entry, read-only role-aware management menus, recovery menu, actual installed CLI regression tests, automatic Teleport ACME cache synchronization, independent update."
