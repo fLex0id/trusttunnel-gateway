@@ -19,6 +19,27 @@ def retry(args, expected, limit=20):
         if last.returncode==0 and last.stdout==expected:return
         time.sleep(.5)
     raise RuntimeError("Data path failed: "+repr(last.stderr if last else b""))
+def link_diagnostics(mode, stage):
+    # Only public peer identifiers, counters and synthetic lab addresses; never dump keys.
+    print(f"HYTR diagnostic: {mode} / {stage}", file=sys.stderr, flush=True)
+    for name in (G, E):
+        for args in (
+            ("ip", "-br", "address"),
+            ("ip", "-4", "route", "show"),
+            ("ip", "-s", "link", "show", "dev", "wg-hytr"),
+            ("wg", "show", "wg-hytr", "latest-handshakes"),
+            ("wg", "show", "wg-hytr", "endpoints"),
+            ("wg", "show", "wg-hytr", "transfer"),
+            ("ss", "-lnutp"),
+            ("nft", "list", "ruleset"),
+        ):
+            try:
+                result = subprocess.run(ns(name, *args), capture_output=True, text=True, timeout=5)
+                print(f"[{name}] {' '.join(args)} (rc={result.returncode})\n{result.stdout}{result.stderr}",
+                      file=sys.stderr, flush=True)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                print(f"[{name}] diagnostic failed: {exc}", file=sys.stderr, flush=True)
+
 def certificate(cert,key,name):
     run("openssl","req","-x509","-newkey","ec","-pkeyopt","ec_paramgen_curve:prime256v1",
         "-nodes","-days","1","-subj","/CN="+name,"-addext","subjectAltName=DNS:"+name,
@@ -69,8 +90,9 @@ def one(bins,mode,obfs,proto):
             go(n,"nft","-c","-f",gf);go(n,"nft","-f",gf)
             go(n,"wg-quick","up",wgfile)
             configs[n]=hf
-        server_cmd=ns(listener,"runuser","-u","hytr-link","--",hy,"server","-c",configs[listener])
-        client_cmd=ns(connector,"runuser","-u","hytr-link","--",hy,"client","-c",configs[connector])
+        # Match the shipped systemd service environment in the isolated lab.
+        server_cmd=ns(listener,"runuser","-u","hytr-link","--","env","HYSTERIA_DISABLE_UPDATE_CHECK=1",hy,"server","-c",configs[listener])
+        client_cmd=ns(connector,"runuser","-u","hytr-link","--","env","HYSTERIA_DISABLE_UPDATE_CHECK=1",hy,"client","-c",configs[connector])
         outer_server=stack.enter_context(process(server_cmd,d/"outer-server.log"))
         outer_client=stack.enter_context(process(client_cmd,d/"outer-client.log"))
         # Render the actual preserved application server and gateway, using only lab-specific paths.
@@ -127,8 +149,13 @@ gw_guard && hy_guard
         base=["curl","-q","--noproxy","*","-fsS","--connect-timeout","2","--max-time","4","--cacert",str(cert/"fullchain.pem")]
         url="https://vpn.test:%d/marker"%TT_PORT
         private=ns(G,*base,"--resolve","vpn.test:%d:10.77.0.2"%TT_PORT,url)
-        retry(private,MARK)
-        retry(ns(G,"runuser","-u","ttclient","--",*base,"--resolve","vpn.test:%d:10.77.0.2"%TT_PORT,url),MARK)
+        print("CHECK",mode,obfs,proto,"private TLS before TrustTunnelClient",flush=True)
+        try:
+            retry(private,MARK)
+            retry(ns(G,"runuser","-u","ttclient","--",*base,"--resolve","vpn.test:%d:10.77.0.2"%TT_PORT,url),MARK)
+        except (RuntimeError, subprocess.TimeoutExpired):
+            link_diagnostics(mode, "private TLS")
+            raise
         # Force the old application's wrong-interface route to fail. The
         # corrected client below must succeed with the identical firewall.
         wrong=ns(G,"runuser","-u","ttclient","--",*base,"--interface","hytrg","--resolve","vpn.test:%d:10.77.0.2"%TT_PORT,url)
