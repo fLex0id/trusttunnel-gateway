@@ -262,7 +262,7 @@ hytr_client_prepare() {
 }
 
 hytr_link_prepare() {
-  local action=$1 mode= obfs= ip= outer_port= tt_port= code= r
+  local action=$1 mode= obfs= ip= outer_port= tt_port= code= r HYTR_LINK_PREPARED=0
   [[ $EUID == 0 ]] || die "Нужны права root"
   hytr_install_start
   [[ ! -e $CONF && ! -e $HYTR_LINK && ! -e /etc/rp && ! -e /usr/local/sbin/rp && ! -e /usr/local/sbin/hytr && ! -e /usr/local/sbin/hyt && ! -e /usr/local/sbin/tt && ! -e /usr/local/sbin/tt-hy2 && ! -e /usr/local/sbin/tt-ovpn && ! -e /etc/sing-box/config.json && ! -e $TT_DIR && ! -e $TTC_DIR ]] || die "Требуется чистый VPS (Teleport допускается)"
@@ -310,6 +310,7 @@ hytr_link_prepare() {
   conf_set EDITION hytr ROLE "$r" LINK_SCHEMA 2 LINK_MODE "$mode" LINK_TT_PORT "$tt_port" || die "Сохранение параметров"
   section "Запуск межсерверного транспорта"
   hytr_link_apply >>"$LOG" 2>&1 || die "Транспорт не запущен. Для повторной попытки: hytr install"
+  HYTR_LINK_PREPARED=1
   hytr_event OK "Службы транспорта запущены"
   ok "Службы транспорта запущены; сквозная связь ещё не подтверждена."
   if [[ $action != join ]]; then hytr_code; note "На втором VPS выберите пункт 4 или выполните bash hytr.sh join"; fi
