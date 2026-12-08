@@ -183,5 +183,7 @@ gw_guard && hy_guard
 if __name__=="__main__":
     assert os.geteuid()==0
     bins=pathlib.Path(sys.argv[1]).resolve()
-    for mode,obfs,proto in (("reverse-hy2","none","http2"),("reverse-hy2","salamander","http3"),("direct-hy2","none","http2")):
-        one(bins,mode,obfs,proto)
+    for mode in ("reverse-hy2", "direct-hy2"):
+        for obfs in ("none", "salamander"):
+            for proto in ("http2", "http3"):
+                one(bins, mode, obfs, proto)
