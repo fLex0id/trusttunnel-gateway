@@ -23,7 +23,7 @@ def apply(s):
     rep('  ok "Сайт «${DECOY_INFO#* }» готов — $(theme_name "${DECOY_INFO%% *}")"','  ok "Сайт готов — $(theme_name "$(cf THEME random)")"')
     rep('    hy_welcome\n    pkg_install python3 ca-certificates', '    hy_welcome "$r"\n    pkg_install python3 ca-certificates')
     rep('    hytr_link_pkgs && hytr_link_apply || die "Link setup failed; retry install or use transport repair"',
-        '    section "Проверка межсерверного транспорта"\n    hytr_link_pkgs && hytr_link_apply >>"$LOG" 2>&1 || die "Транспорт не готов; повторите install или hytr transport repair"\n    ok "Межсерверные службы готовы"')
+        '    section "Проверка межсерверного транспорта"\n    if [[ ${HYTR_LINK_PREPARED:-0} != 1 ]] || ! hytr_link_check; then\n      hytr_link_pkgs && hytr_link_apply >>"$LOG" 2>&1 || die "Транспорт не готов; повторите install или hytr transport repair"\n    fi\n    ok "Межсерверные службы готовы"')
     rep('  UI_STEP=$((UI_STEP + 1))\n  printf', '  UI_STEP=$((UI_STEP + 1))\n  hytr_event INFO "Шаг $UI_STEP/$UI_STEPS: $*"\n  printf')
     rep('    yesno "Вернуться к выбору сертификата?" y || die', '    hytr_event ERROR "TLS Hysteria2: источник не прошёл проверку"\n    yesno "Вернуться к выбору сертификата?" y || die')
     # Only the server certificate paths are extended. Application ingress and
