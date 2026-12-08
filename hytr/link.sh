@@ -327,6 +327,10 @@ main() {
   conf_load
   if [[ $(cf EDITION) == hytr ]]; then
     if hytr_is_link && [[ $(cf LINK_SCHEMA) != 2 ]]; then die "Старая alpha.1 несовместима с новой схемой; требуется чистая установка обоих VPS."; fi
+    if [[ $cmd == perf ]]; then
+      [[ $EUID == 0 ]] || die "Нужны права root"
+      hytr_perf; return
+    fi
     hytr_original_main "$@"; return
   fi
   if [[ -e $CONF || -e /usr/local/sbin/hyt || -e /etc/rp || -e /usr/local/sbin/rp || -e $HYTR_LINK ]]; then die "Обнаружена существующая установка. HYTR требует отдельный VPS."; fi
