@@ -112,6 +112,7 @@ hytr_install_memo() {
   note "hytr — меню; hytr status — состояние; hytr doctor — диагностика"
   note "hytr logs — текущий журнал; hytr logs install — последний журнал установки"
   note "hytr cert status — сертификат"
+  note "hytr perf — параметры сети и UDP; hytr speedtest — тест загрузки"
   if hytr_is_link; then note "hytr transport status — состояние межсерверного транспорта"; fi
   if [[ -n $HYTR_INSTALL_LOG ]]; then note "Журнал установки: $HYTR_INSTALL_LOG"; fi
   hytr_event INFO "Этап завершён: $(role); ${1:-application}"
