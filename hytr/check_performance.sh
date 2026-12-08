@@ -11,7 +11,7 @@ curl() {
   fi
   printf "25000000 10000000 200 0.2 2.5"
 }
-if hy_speedtest >"$d/out"; then echo "Partial test must fail"; exit 1; fi
+if hy_speedtest >"$d/out" 2>&1; then echo "Partial test must fail"; exit 1; fi
 grep -F "Через зарубежный выход: 0.80 Мбит/с" "$d/out"
 grep -F "Прямой выход этого VPS: 80.00 Мбит/с" "$d/out"
 grep -F "неполный или неуспешный тест" "$d/out"
