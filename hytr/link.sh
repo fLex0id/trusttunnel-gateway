@@ -117,6 +117,7 @@ After=network-online.target wg-quick@wg-hytr.service hytr-link-guard.service
 User=hytr-link
 Group=hytr-link
 Environment=HYSTERIA_DISABLE_UPDATE_CHECK=1
+ExecStartPre=+$BIN tune-udp
 ExecStart=/usr/local/bin/hytr-hysteria $action -c $HYTR_LINK/hysteria.json
 Restart=always
 RestartSec=3
@@ -330,6 +331,12 @@ main() {
     if [[ $cmd == perf ]]; then
       [[ $EUID == 0 ]] || die "Нужны права root"
       hytr_perf; return
+    fi
+    if [[ $cmd == tune-udp ]]; then
+      [[ $EUID == 0 ]] || die "Нужны права root"
+      hytr_is_link || die "Настройка UDP-буферов предназначена для межсерверного Hysteria2"
+      if [[ $(cf HYTR_UDP_TUNE 1) == 0 ]]; then note "Автоматическая настройка UDP отключена"; return 0; fi
+      hytr_udp_buffers; return
     fi
     hytr_original_main "$@"; return
   fi

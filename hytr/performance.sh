@@ -1,12 +1,40 @@
-# HYTR read-only performance diagnostics. Do not change global sysctls automatically.
+# HYTR performance diagnostics and bounded UDP socket tuning.
+# Raise runtime floors only. Do not reduce existing larger values or rewrite
+# the host's sysctl configuration. New sockets use the updated limits.
+hytr_udp_buffers() {
+  local name target value applied max
+  for name in net.core.rmem_max net.core.wmem_max net.core.rmem_default; do
+    target=16777216
+    if [[ $name == net.core.rmem_default ]]; then
+      target=1048576
+      max=$(sysctl -n net.core.rmem_max 2>/dev/null) || max=
+      if [[ ! $max =~ ^[0-9]{1,10}$ ]] || (( 10#$max < target )); then
+        warn "$name: не увеличен, недостаточный rmem_max"; continue
+      fi
+    fi
+    if ! value=$(sysctl -n "$name" 2>/dev/null) || [[ ! $value =~ ^[0-9]{1,10}$ ]]; then
+      warn "$name: невозможно прочитать текущее значение"; continue
+    fi
+    if (( 10#$value >= target )); then
+      note "$name: $value (сохранено)"; continue
+    fi
+    if sysctl -w "$name=$target" >/dev/null 2>&1 && applied=$(sysctl -n "$name" 2>/dev/null) && [[ $applied =~ ^[0-9]{1,10}$ ]] && (( 10#$applied >= target )); then
+      ok "$name: $value → $applied"
+    else
+      warn "$name: не удалось подтвердить увеличение $value → $target; запуск транспорта продолжается"
+    fi
+  done
+  return 0
+}
+
 hytr_perf() {
   local name value
   section "Сеть и производительность" "Роль: $(role); режим: $(cf LINK_MODE direct-tt)"
-  for name in net.core.rmem_max net.core.wmem_max net.ipv4.tcp_congestion_control net.core.default_qdisc; do
+  for name in net.core.rmem_max net.core.wmem_max net.core.rmem_default net.core.wmem_default net.ipv4.tcp_congestion_control net.core.default_qdisc; do
     value=$(sysctl -n "$name" 2>/dev/null) || value=недоступно
     kv "$name" "$value"
     if [[ $name == net.core.*mem_max && $value =~ ^[0-9]+$ ]] && (( value < 16777216 )); then
-      note "Лимит ниже 16 МиБ (ориентир документации Hysteria2); проверьте потери до изменения."
+      note "Лимит ниже 16 МиБ (ориентир документации Hysteria2); проверьте журнал транспорта."
     fi
   done
   section "UDP: накопленные счётчики ядра"
@@ -18,6 +46,10 @@ hytr_perf() {
     section "Интерфейсы и MTU"
     ip -br link
     if hytr_is_link; then ip -s link show wg-hytr || true; fi
+  fi
+  if command -v ss >/dev/null; then
+    section "Фактические UDP-буферы и потери сокетов HYTR"
+    ss -ulnpm | awk '/users:.*"(sing-box|hytr-hysteria)"/ {print; found=1; next} found {if ($0 ~ /skmem:/) print; found=0}' || true
   fi
   note "hytr speedtest — загрузка через туннель и напрямую (без участка клиент → VPS-1)."
   note "Настройки системы не изменены."

@@ -24,3 +24,28 @@ test "$(wc -l <"$d/calls")" = 1
 ! grep -F socks5h "$d/calls"
 bash -n tools/hytr-uninstall.sh
 echo "PASS partial download detection, direct measurement despite tunnel failure, role-specific test, uninstall syntax"
+
+# Mock sysctl: no changes to the host in the unit test.
+declare -A sys=([net.core.rmem_max]=212992 [net.core.wmem_max]=33554432 [net.core.rmem_default]=212992)
+sysctl() {
+  case $1 in
+    -n) [[ -v sys[$2] ]] || return 1; printf "%s\n" "${sys[$2]}" ;;
+    -w) local k=${2%%=*} v=${2#*=}; printf "%s\n" "$2" >>"$d/writes"; sys[$k]=$v ;;
+    *) return 1 ;;
+  esac
+}
+hytr_udp_buffers >"$d/tune"
+[[ ${sys[net.core.rmem_max]} == 16777216 && ${sys[net.core.wmem_max]} == 33554432 && ${sys[net.core.rmem_default]} == 1048576 ]]
+grep -Fx "net.core.rmem_max=16777216" "$d/writes"
+grep -Fx "net.core.rmem_default=1048576" "$d/writes"
+! grep -q wmem_max "$d/writes"
+[[ $(wc -l <"$d/writes") == 2 ]]
+hytr_udp_buffers >/dev/null
+[[ $(wc -l <"$d/writes") == 2 ]]
+grep -Fq "ExecStartPre=+\$BIN tune-udp" dist/hytr.sh
+# A read-only / constrained host must not turn a performance warning into a service outage.
+sysctl() { if [[ $1 == -n ]]; then echo 212992; else return 1; fi; }
+hytr_udp_buffers >"$d/denied" 2>&1
+grep -F "запуск транспорта продолжается" "$d/denied"
+grep -F "недостаточный rmem_max" "$d/denied"
+echo "PASS UDP floor, higher administrator value preserved, repeat no-op, nonfatal restricted kernel, service hook"
