@@ -246,7 +246,7 @@ hytr_client_prepare() {
   fi
   name=trusttunnel_client-hytr-1.3.0-r1-$a
   tmp=$(mktemp -d) || return 1
-  if ! fetch "https://github.com/$TT_REPO/releases/download/hytr-client-v1.3.0-r1/$name" "$tmp/bin"; then
+  if ! fetch "https://github.com/$HYTR_RELEASE_REPO/releases/download/hytr-client-v1.3.0-r1/$name" "$tmp/bin"; then
     rm -rf "$tmp"; err "Проверенный компонент HYTR недоступен"; return 1
   fi
   actual=$(sha256sum "$tmp/bin") || { rm -rf "$tmp"; return 1; }
