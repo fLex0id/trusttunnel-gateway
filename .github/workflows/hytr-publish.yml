@@ -1,0 +1,82 @@
+name: Publish validated independent HYTR release
+on:
+  workflow_run:
+    workflows: ["HYTR candidate with verified client reuse"]
+    types: [completed]
+    branches: [main]
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: independent-hytr-release
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'fLex0id/hytr' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - name: Require exact green candidate and verify package
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh run view "$RUN_ID" --json headSha --jq .headSha)" = "$SOURCE_SHA"
+          test "$(gh run view "$RUN_ID" --json conclusion --jq .conclusion)" = success
+          version=$(cat hytr/VERSION)
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh run download "$RUN_ID" --name "hytr-$version-candidate-not-for-production" --dir candidate
+          cd candidate
+          sha256sum -c hytr.sh.sha256
+          sha256sum -c hytr-uninstall.sh.sha256
+          bash -n hytr.sh
+          bash -n hytr-uninstall.sh
+          test "$(sed -n "s/^SELF_VERSION=//p" hytr.sh)" = "$version"
+          grep -Fx "HYTR_RELEASE_REPO=fLex0id/hytr" hytr.sh
+          for arch in x86_64 aarch64; do
+            name=trusttunnel_client-hytr-1.3.0-r1-$arch
+            (cd "$arch"; sha256sum -c "$name.sha256")
+            hash=$(sha256sum "$arch/$name" | cut -d" " -f1)
+            grep -Fx "$hash  $name" client-checksums.txt
+            grep -Fx "HYTR_TTC_HASH_${arch^^}=$hash" hytr.sh
+          done
+      - name: Publish and verify immutable component assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=hytr-client-v1.3.0-r1
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --target "$SOURCE_SHA" --draft --prerelease --latest=false \
+              --title "HYTR TrustTunnelClient 1.3.0-r1 (verified component)" \
+              --notes "Exact verified upstream-patched component, reused from the original HYTR baseline." \
+              candidate/x86_64/trusttunnel_client-hytr-1.3.0-r1-x86_64{,.sha256} \
+              candidate/aarch64/trusttunnel_client-hytr-1.3.0-r1-aarch64{,.sha256} \
+              candidate/x86_64/LICENSE candidate/ttclient_patch.py candidate/client-checksums.txt
+          fi
+          mkdir -p component-verify
+          gh release download "$tag" --pattern "trusttunnel_client-hytr-1.3.0-r1-*" --dir component-verify
+          (cd component-verify; sha256sum -c ../candidate/client-checksums.txt)
+          if [[ $(gh release view "$tag" --json isDraft --jq .isDraft) == true ]]; then
+            gh release edit "$tag" --draft=false --prerelease --latest=false
+          fi
+      - name: Publish stable release from exact candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(cat hytr/VERSION)
+          tag=v$version
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release already exists; refusing to overwrite." >&2; exit 1
+          fi
+          printf "HYTR %s. All required CI jobs passed (run %s). Installer and uninstaller packaged from the exact tested source commit %s. Real deployment performance must be measured independently.\n" "$version" "$RUN_ID" "$SOURCE_SHA" > release-notes.md
+          gh release create "$tag" --target "$SOURCE_SHA" --draft --title "HYTR $version" --notes-file release-notes.md \
+            candidate/hytr.sh candidate/hytr.sh.sha256 candidate/hytr-uninstall.sh candidate/hytr-uninstall.sh.sha256 candidate/README.md candidate/client-checksums.txt
+          gh release edit "$tag" --draft=false --prerelease=false --latest
