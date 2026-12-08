@@ -153,7 +153,7 @@ User=ttclient''')
   local cur want bk''')
     s=apply_install_overlay(s)
     code=(ROOT/"hytr/link.py").read_text().rstrip()
-    link="\n".join((ROOT/"hytr"/name).read_text() for name in ("install_ui.sh","server_certificates.sh","link.sh"))
+    link="\n".join((ROOT/"hytr"/name).read_text() for name in ("install_ui.sh","server_certificates.sh","performance.sh","link.sh"))
     rep('\nmain "$@"\n','\n'+link+'\nhytr_link_python() {\n  cat <<\'HYTR_LINK_PY_EOF\'\n'+code+'\nHYTR_LINK_PY_EOF\n}\nmain "$@"\n')
     py=s.split("  cat <<'HYTR_PY_EOF'\n",1)[1].split("\nHYTR_PY_EOF\n",1)[0]+"\n"
     compile(py,"tt.py","exec")
