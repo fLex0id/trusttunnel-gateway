@@ -51,7 +51,14 @@ ip -4 rule show >"$backup/ip-rules.txt"
 ip -4 route show table all >"$backup/ip-routes.txt"
 
 # Timers first, then application, then the private transport.
-units=(tt-watchdog.timer tt-ru.timer tt-cert.timer hyt-cert.timer hytr-cert.timer tt-watchdog.service tt-ru.service tt-cert.service hyt-cert.service hytr-cert.service sing-box.service trusttunnel-client.service trusttunnel.service hytr-transport.service wg-quick@wg-hytr.service hytr-link-guard.service)
+if [[ $role == gateway ]]; then
+  units=(tt-watchdog.timer tt-ru.timer hytr-cert.timer tt-watchdog.service tt-ru.service hytr-cert.service sing-box.service trusttunnel-client.service)
+else
+  units=(tt-cert.timer tt-cert.service trusttunnel.service)
+fi
+if [[ -d /etc/hytr-link ]]; then
+  units+=(hytr-transport.service wg-quick@wg-hytr.service hytr-link-guard.service)
+fi
 for u in "${units[@]}"; do
   state=$(systemctl show -p LoadState --value "$u" 2>/dev/null || true)
   if [[ -n $state && $state != not-found ]]; then
@@ -129,7 +136,9 @@ if command -v ufw >/dev/null && LC_ALL=C ufw status | grep -q '^Status: active';
 if ip link show wg-hytr >/dev/null 2>&1; then ip link delete wg-hytr; fi
 if command -v nft >/dev/null; then
   nft list ruleset >/dev/null
-  for spec in 'inet hytr_link' 'inet hytr_guard' 'inet hyt_guard' 'inet tt_guard' 'ip hytr_hop' 'ip hyt_hop'; do
+  tables=('inet hytr_link')
+  if [[ $role == gateway ]]; then tables+=('inet hytr_guard' 'inet tt_guard' 'ip hytr_hop'); fi
+  for spec in "${tables[@]}"; do
     read -r family table <<<"$spec"
     if nft list table "$family" "$table" >/dev/null 2>&1; then nft delete table "$family" "$table"; fi
   done
@@ -141,8 +150,14 @@ done
 rm -f /etc/systemd/system/wg-quick@wg-hytr.service.d/10-hytr.conf
 rmdir /etc/systemd/system/wg-quick@wg-hytr.service.d 2>/dev/null || true
 rm -f /etc/wireguard/wg-hytr.conf
-rm -rf /etc/tt /etc/hytr-link /etc/sing-box /opt/trusttunnel /opt/trusttunnel_client /usr/local/lib/tt /var/lib/tt /var/lib/sing-box /var/www/tt-decoy /var/www/tt-acme
-rm -f /usr/local/sbin/hytr /usr/local/bin/hytr-hysteria /usr/local/bin/sing-box
+rm -rf /etc/tt /etc/hytr-link /usr/local/lib/tt /var/lib/tt
+rm -f /usr/local/sbin/hytr /usr/local/bin/hytr-hysteria
+if [[ $role == gateway ]]; then
+  rm -rf /etc/sing-box /opt/trusttunnel_client /var/lib/sing-box
+  rm -f /usr/local/bin/sing-box
+else
+  rm -rf /opt/trusttunnel /var/www/tt-decoy /var/www/tt-acme
+fi
 rm -f /var/log/tt.log
 # Old installation logs have already been archived.
 rm -rf /var/log/hytr
