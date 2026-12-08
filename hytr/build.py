@@ -12,7 +12,7 @@ def main():
         nonlocal s
         if s.count(old)!=1: raise RuntimeError("Base mismatch: "+old[:100])
         s=s.replace(old,new,1)
-    rep("SELF_VERSION=1.2.3","SELF_VERSION="+ver)
+    rep("SELF_VERSION=1.2.3","SELF_VERSION="+ver+"\nHYTR_RELEASE_REPO=fLex0id/hytr")
     rep('main() {\n  local cmd=', 'hytr_original_main() {\n  local cmd=')
     # Scope the sing-box policy positively: kernel sockets can lack a skuid,
     # so a negative UID comparison followed by unconditional rejects is unsafe.
@@ -84,10 +84,11 @@ User=ttclient''')
     rep('      kv "TrustTunnel" "$(dot_state trusttunnel-client)"','      kv "TrustTunnel" "$(dot_state trusttunnel-client)"\n      kv "Транспорт" "$(cf LINK_MODE direct-tt)"')
     rep('      kv "TrustTunnel" "$(dot_state trusttunnel) · $(srv_domain)"','      kv "TrustTunnel" "$(dot_state trusttunnel) · $(srv_domain):$(srv_port)"\n      kv "Транспорт" "$(cf LINK_MODE direct-tt)"')
     rep('  note "Журнал: hytr logs. Не публикуйте ключи и необработанные журналы."','  if hytr_is_link; then hytr_link_status; fi\n  note "Журнал: hytr logs. Не публикуйте ключи и необработанные журналы."')
-    # Preserve original self-update validation/rollback, use a separate HYTR branch channel.
-    rep('https://raw.githubusercontent.com/$TT_REPO/main/hytr/VERSION','https://raw.githubusercontent.com/$TT_REPO/hytr-dev/hytr/VERSION')
-    rep('https://github.com/$TT_REPO/releases/download/hytr-v$ver/hytr.sh.sha256','https://raw.githubusercontent.com/$TT_REPO/hytr-dev/hytr/hytr.sh.sha256')
-    rep('https://github.com/$TT_REPO/releases/download/hytr-v$ver/hytr.sh','https://raw.githubusercontent.com/$TT_REPO/hytr-dev/hytr/hytr.sh')
+    # The independent distribution uses stable GitHub Releases, not a mutable development branch.
+    rep('  if ! fetch "https://raw.githubusercontent.com/$TT_REPO/main/hytr/VERSION" "$tmp/version"; then rm -rf "$tmp"; return 1; fi\n  ver=$(cat "$tmp/version")',
+        '  local tag\n  tag=$(gh_latest "$HYTR_RELEASE_REPO")\n  ver=${tag#v}\n  if [[ -z $ver ]]; then rm -rf "$tmp"; warn "Стабильный релиз HYTR недоступен"; return 1; fi')
+    rep('https://github.com/$TT_REPO/releases/download/hytr-v$ver/hytr.sh.sha256','https://github.com/$HYTR_RELEASE_REPO/releases/download/v$ver/hytr.sh.sha256')
+    rep('https://github.com/$TT_REPO/releases/download/hytr-v$ver/hytr.sh','https://github.com/$HYTR_RELEASE_REPO/releases/download/v$ver/hytr.sh')
     # Fresh-install rollback: do not restart units that were absent before application.
     rep('  local -a changed=() acts=()', '  local -a changed=() acts=()\n  local -A old_active=() old_enabled=() old_load=()')
     rep('  for line in "${changed[@]}"; do\n    IFS=\'|\' read -r f dst mode own act <<<"$line"\n    done_count=', '''  local action u
