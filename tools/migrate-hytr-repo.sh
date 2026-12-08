@@ -4,9 +4,9 @@ set -Eeuo pipefail
 umask 077
 old=fLex0id/trusttunnel-gateway
 new=fLex0id/hytr
-run=48127013926
-tested=dd115529aaeebfbf342168ecb22b3134ac9bc8b7
-source_sha=cc63d9ada64570c84070ee724bfcf9c9c2f71268
+run=48129572018
+tested=b3eb07414546d24a035cf27d23eaec794d4c79d0
+source_sha=b3eb07414546d24a035cf27d23eaec794d4c79d0
 for cmd in git gh tar; do command -v "$cmd" >/dev/null || { echo "Не установлен $cmd" >&2; exit 1; }; done
 gh auth status
 [[ $(gh run view "$run" -R "$old" --json headSha --jq .headSha) == "$tested" ]]
