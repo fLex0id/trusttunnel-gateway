@@ -1,8 +1,8 @@
 name: HYTR candidate with verified client reuse
 on:
   push:
-    branches: [hytr-dev, hytr-ui-0.2.2]
-    paths: ['hytr/**', '.github/workflows/hytr-alpha.yml']
+    branches: [hytr-dev, hytr-ui-0.2.2, hytr-next-0.2.3, main]
+    paths: ['hytr/**', 'tools/hytr-uninstall.sh', 'hyt/**', 'src/**', 'tests/**', '.github/workflows/hytr-alpha.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -21,6 +21,7 @@ jobs:
           python3 -m unittest discover -s hytr -p 'test_link.py' -v
           bash hytr/check_regressions.sh
           bash hytr/check_install_ui.sh
+          bash hytr/check_performance.sh
       - name: HYTR inherited direct-mode regressions and PTY
         run: |
           sed 's/hyt/hytr/g;s/HYT/HYTR/g' tests/test_hyt.sh | bash
@@ -51,7 +52,7 @@ jobs:
         with:
           fetch-depth: 0
       - name: Require unchanged upstream patch
-        run: git diff --exit-code 337c45db3855b311c7c6470847c8e49a727b7251 HEAD -- hytr/ttclient_patch.py
+        run: test "$(git hash-object hytr/ttclient_patch.py)" = "36279b7a477659d07f12fbe6615f64b0838cb6fd"
       - name: Reuse the exact tested client from the baseline release
         run: |
           set -euxo pipefail
@@ -133,8 +134,10 @@ jobs:
             sed 's/hyt/hytr/g;s/HYT/HYTR/g' "tests/$f" >"tests/${f/hyt/hytr}"
           done
           sudo unshare -n -m --propagation private bash -c 'ip link set lo up; python3 tests/check_hytr.py "$1" salamander' check "$RUNNER_TEMP/tt-bins"
+          sudo unshare -n -m --propagation private bash -c 'ip link set lo up; python3 tests/check_hytr.py "$1" none' check "$RUNNER_TEMP/tt-bins"
+          printf '\nsource hytr/check_uninstall.sh\n' >> tests/check_hytr_install.sh
           sudo env GITHUB_ACTIONS=true bash tests/check_hytr_install.sh "$RUNNER_TEMP/tt-bins"
-          printf '\nsource hytr/check_server_certificates.sh\n' >> tests/check_hytr_server.sh
+          printf '\nsource hytr/check_server_certificates.sh\nsource hytr/check_uninstall.sh\n' >> tests/check_hytr_server.sh
           sudo env GITHUB_ACTIONS=true HYTR_TEST_SERVER_PORT=8443 bash tests/check_hytr_server.sh
       - uses: actions/download-artifact@v4
         if: matrix.mode == 'link'
@@ -186,7 +189,9 @@ jobs:
           git diff --exit-code -- hytr/client-checksums.txt
           python3 hytr/build.py
           install -m 755 dist/hytr.sh candidate/hytr.sh
-          (cd candidate; sha256sum hytr.sh > hytr.sh.sha256)
+          install -m 755 tools/hytr-uninstall.sh candidate/hytr-uninstall.sh
+          (cd candidate; sha256sum hytr.sh > hytr.sh.sha256; sha256sum hytr-uninstall.sh > hytr-uninstall.sh.sha256)
+          cp hytr/README.md candidate/README.md
           cp hytr/client-checksums.txt candidate/
           cp hytr/ttclient_patch.py candidate/
           echo "version=$(cat hytr/VERSION)" >>"$GITHUB_OUTPUT"
